@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build linux && (amd64 || arm64 || loong64)
+//go:build linux && (amd64 || arm64 || loong64 || ppc64le || s390x || riscv64 || 386 || arm)
 
 package libc // import "modernc.org/libc"
 
@@ -32,6 +32,10 @@ func X__builtin_round(tls *TLS, x float64) (r float64) {
 	return Xround(tls, x)
 }
 
+func X__builtin_lround(tls *TLS, x float64) (r long) {
+	return Xlround(tls, x)
+}
+
 func X__builtin_roundf(tls *TLS, x float32) (r float32) {
 	return Xroundf(tls, x)
 }
@@ -58,10 +62,6 @@ func X__builtin_ctz(t *TLS, n uint32) int32 {
 
 func X__builtin_clz(t *TLS, n uint32) int32 {
 	return int32(mbits.LeadingZeros32(n))
-}
-
-func X__builtin_clzl(t *TLS, n ulong) int32 {
-	return int32(mbits.LeadingZeros64(n))
 }
 
 func X__builtin_clzll(t *TLS, n uint64) int32 {
@@ -164,11 +164,6 @@ func X__builtin_popcount(t *TLS, x uint32) int32 {
 	return int32(mbits.OnesCount32(x))
 }
 
-// int __builtin_popcountl (unsigned long x)
-func X__builtin_popcountl(t *TLS, x ulong) int32 {
-	return int32(mbits.OnesCount64(x))
-}
-
 // char * __builtin___strcpy_chk (char *dest, const char *src, size_t os);
 func X__builtin___strcpy_chk(t *TLS, dest, src uintptr, os Tsize_t) uintptr {
 	return Xstrcpy(t, dest, src)
@@ -254,7 +249,7 @@ func X__builtin_mul_overflowUint128(t *TLS, a, b Uint128, res uintptr) int32 {
 }
 
 func X__builtin_unreachable(t *TLS) {
-	fmt.Fprintf(os.Stderr, "unrechable\n")
+	fmt.Fprintf(os.Stderr, "unreachable\n")
 	os.Stderr.Sync()
 	Xexit(t, 1)
 }
@@ -295,7 +290,12 @@ func X__builtin___memset_chk(t *TLS, s uintptr, c int32, n, os Tsize_t) uintptr 
 
 // size_t __builtin_object_size (const void * ptr, int type)
 func X__builtin_object_size(t *TLS, p uintptr, typ int32) Tsize_t {
-	return ^Tsize_t(0) //TODO frontend magic
+	switch typ {
+	case 0, 1:
+		return ^Tsize_t(0)
+	default:
+		return 0
+	}
 }
 
 // int __builtin___sprintf_chk (char *s, int flag, size_t os, const char *fmt, ...);
@@ -323,6 +323,11 @@ func X__builtin___vsnprintf_chk(t *TLS, str uintptr, maxlen Tsize_t, flag int32,
 	}
 
 	return Xsnprintf(t, str, maxlen, format, args)
+}
+
+// int __builtin___vsprintf_chk(char *s, int flag, size_t os, const char *format, va_list ap);
+func X__builtin___vsprintf_chk(t *TLS, s uintptr, flag int32, os Tsize_t, format, args uintptr) (r int32) {
+	return Xvsprintf(t, s, format, args)
 }
 
 func Xisnan(t *TLS, x float64) int32 {
@@ -359,6 +364,22 @@ func X__isnanl(t *TLS, arg float64) int32 {
 
 func X__builtin_isnanl(t *TLS, x float64) int32 {
 	return Bool32(math.IsNaN(x))
+}
+
+// cc/v4 declares no __builtin_signbit*, so a call passes its argument promoted
+// to double: X__builtin_signbitf takes a float64 too. The promotion keeps the
+// sign.
+
+func X__builtin_signbit(t *TLS, x float64) int32 {
+	return int32(math.Float64bits(x) >> 63)
+}
+
+func X__builtin_signbitf(t *TLS, x float64) int32 {
+	return int32(math.Float64bits(x) >> 63)
+}
+
+func X__builtin_signbitl(t *TLS, x float64) int32 {
+	return int32(math.Float64bits(x) >> 63)
 }
 
 func X__builtin_llabs(tls *TLS, a int64) int64 {

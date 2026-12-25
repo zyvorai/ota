@@ -3,6 +3,7 @@ package strftime
 import (
 	"bytes"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -64,14 +65,15 @@ func AppendFormat(dst []byte, fmt string, t time.Time) []byte {
 		case 'S':
 			dst = appendInt2(dst, t.Second(), flag)
 			return nil
-		case 'L':
-			dst = append(dst, t.Format(".000")[1:]...)
-			return nil
-		case 'f':
-			dst = append(dst, t.Format(".000000")[1:]...)
-			return nil
-		case 'N':
-			dst = append(dst, t.Format(".000000000")[1:]...)
+		case 'L', 'f', 'N':
+			ns := t.Nanosecond()
+			dst = appendInt3(dst, ns/1_000_000)
+			if spec != 'L' {
+				dst = appendInt3(dst, ns/1_000%1_000)
+			}
+			if spec == 'N' {
+				dst = appendInt3(dst, ns%1_000)
+			}
 			return nil
 		case 'y':
 			dst = t.AppendFormat(dst, "06")
@@ -80,8 +82,11 @@ func AppendFormat(dst []byte, fmt string, t time.Time) []byte {
 			dst = t.AppendFormat(dst, "2006")
 			return nil
 		case 'C':
-			dst = t.AppendFormat(dst, "2006")
-			dst = dst[:len(dst)-2]
+			century := century(t)
+			if century >= 0 && century < 10 {
+				dst = append(dst, '0')
+			}
+			dst = strconv.AppendInt(dst, int64(century), 10)
 			return nil
 		case 'U':
 			dst = appendWeekNumber(dst, t, flag, true)
@@ -146,6 +151,15 @@ func AppendFormat(dst []byte, fmt string, t time.Time) []byte {
 
 // Parse converts a textual representation of time to the time value it represents
 // according to the strptime format specification.
+//
+// The following specifiers are not supported for parsing:
+//
+//	%g %k %l %s %u %w %C %G %Q %U %V %W
+//
+// You must also avoid digits and these letter sequences
+// in fmt literals:
+//
+//	Jan Mon MST PM pm
 func Parse(fmt, value string) (time.Time, error) {
 	pattern, err := layout(fmt, true)
 	if err != nil {
@@ -156,6 +170,15 @@ func Parse(fmt, value string) (time.Time, error) {
 
 // Layout converts a strftime format specification
 // to a Go time pattern specification.
+//
+// The following specifiers are not supported by Go patterns:
+//
+//	%f %g %k %l %s %u %w %C %G %L %N %Q %U %V %W
+//
+// You must also avoid digits and these letter sequences
+// in fmt literals:
+//
+//	Jan Mon MST PM pm
 func Layout(fmt string) (string, error) {
 	return layout(fmt, false)
 }
@@ -188,6 +211,12 @@ func layout(fmt string, parsing bool) (string, error) {
 
 	parser.format = func(spec, flag byte) error {
 		if layout := goLayout(spec, flag, parsing); layout != "" {
+			if parsing && mergesUnderscore(dst, layout) {
+				layout = goLayout(spec, flag, false)
+			}
+			if mergesUnderscore(dst, layout) {
+				return formatError{message: "cannot follow '_'"}
+			}
 			dst = append(dst, layout...)
 			return nil
 		}
@@ -220,6 +249,10 @@ func layout(fmt string, parsing bool) (string, error) {
 
 // UTS35 converts a strftime format specification
 // to a Unicode Technical Standard #35 Date Format Pattern.
+//
+// The following specifiers are not supported by UTS35:
+//
+//	%e %k %l %u %w %C %P %U %W
 func UTS35(fmt string) (string, error) {
 	const quote = '\''
 	var quoted bool
@@ -277,6 +310,31 @@ func year(y int) time.Time {
 	return time.Date(y, time.January, 1, 0, 0, 0, 0, time.UTC)
 }
 
+func century(t time.Time) int {
+	y := t.Year()
+	c := y / 100
+	if y%100 < 0 {
+		c--
+	}
+	return c
+}
+
+// mergesUnderscore reports whether Go would read
+// the '_' ending dst and the start of layout
+// as a single _2 or __2 element.
+func mergesUnderscore(dst []byte, layout string) bool {
+	if !bytes.HasSuffix(dst, []byte("_")) {
+		return false
+	}
+	if strings.HasPrefix(layout, "_2") {
+		return true
+	}
+	if !strings.HasPrefix(layout, "2") {
+		return false
+	}
+	return bytes.HasSuffix(dst, []byte("__")) || !strings.HasPrefix(layout, "2006")
+}
+
 func appendWeekNumber(dst []byte, t time.Time, flag byte, sunday bool) []byte {
 	offset := int(t.Weekday())
 	if sunday {
@@ -309,6 +367,11 @@ func appendInt2(dst []byte, i int, flag byte) []byte {
 		dst = append(dst, flag)
 	}
 	return appendInt1(dst, i)
+}
+
+func appendInt3(dst []byte, i int) []byte {
+	dst = appendInt1(dst, i/100)
+	return appendInt2(dst, i%100, 0)
 }
 
 const smallsString = "" +
