@@ -2,13 +2,11 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build !(linux && (amd64 || arm64 || loong64))
+//go:build !linux || mips64le
 
-//go.generate echo package libc > ccgo.go
-//go:generate go fmt ./...
+///go.generate echo package libc > ccgo.go
+///go:generate go fmt -l -s -w ./...
 
-// Package libc provides run time support for ccgo generated programs and
-// implements selected parts of the C standard library.
 package libc // import "modernc.org/libc"
 
 //TODO use O_RDONLY etc. from fcntl header
@@ -17,6 +15,7 @@ package libc // import "modernc.org/libc"
 
 import (
 	"bufio"
+	"bytes"
 	crand "crypto/rand"
 	"fmt"
 	"math"
@@ -25,7 +24,6 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,8 +52,6 @@ var (
 	allocMu            sync.Mutex
 	environInitialized bool
 	isWindows          bool
-	ungetcMu           sync.Mutex
-	ungetc             = map[uintptr]byte{}
 )
 
 // Keep these outside of the var block otherwise go generate will miss them.
@@ -139,10 +135,20 @@ func Start(main func(*TLS, int32, uintptr) int32) {
 	exit(t, rc, audit)
 }
 
+// void exit(int status);
+//
+// exit runs the atexit handlers of the process, newest first, with t, then the
+// functions registered by AtExit, flushes the stdio streams and ends the
+// process. A handler may register more handlers, which run next. See also
+// SetExitUnwind.
 func Xexit(t *TLS, status int32) {
 	if __ccgo_strace {
 		trc("t=%v status=%v, (%v:)", t, status, origin(2))
 	}
+	if t != nil && t.exitUnwind {
+		t.exitUnwound(status)
+	}
+
 	exit(t, status, false)
 }
 
@@ -157,9 +163,11 @@ func exit(t *TLS, status int32, audit bool) {
 		CoverCReport(buf)
 		buf.Flush()
 	}
-	for _, v := range atExit {
-		v()
+	runProcessExitHandlers(t, &atExitHandlers)
+	for i := len(atExit) - 1; i >= 0; i-- {
+		atExit[i]()
 	}
+	flushStreams()
 	if audit {
 		t.Close()
 		if tlsBalance != 0 {
@@ -171,7 +179,13 @@ func exit(t *TLS, status int32, audit bool) {
 }
 
 // void _exit(int status);
-func X_exit(_ *TLS, status int32) {
+//
+// See also SetExitUnwind.
+func X_exit(t *TLS, status int32) {
+	if t != nil && t.exitUnwind {
+		panic(ExitError{Status: status})
+	}
+
 	if dmesgs {
 		dmesg("%v: EXIT %v", origin(1), status)
 	}
@@ -207,15 +221,7 @@ func Xsetbuf(t *TLS, stream, buf uintptr) {
 	if __ccgo_strace {
 		trc("t=%v buf=%v, (%v:)", t, buf, origin(2))
 	}
-	//TODO panic(todo(""))
-}
-
-// size_t confstr(int name, char *buf, size_t len);
-func Xconfstr(t *TLS, name int32, buf uintptr, len types.Size_t) types.Size_t {
-	if __ccgo_strace {
-		trc("t=%v name=%v buf=%v len=%v, (%v:)", t, name, buf, len, origin(2))
-	}
-	panic(todo(""))
+	setbuf(t, stream, buf)
 }
 
 // int puts(const char *s);
@@ -223,7 +229,7 @@ func Xputs(t *TLS, s uintptr) int32 {
 	if __ccgo_strace {
 		trc("t=%v s=%v, (%v:)", t, s, origin(2))
 	}
-	n, err := fmt.Printf("%s\n", GoString(s))
+	n, err := write([]byte(GoString(s) + "\n"))
 	if err != nil {
 		return stdio.EOF
 	}
@@ -245,17 +251,6 @@ func Xrandom(t *TLS) long {
 	r := randomGen.Int63n(math.MaxInt32 + 1)
 	randomMu.Unlock()
 	return long(r)
-}
-
-func write(b []byte) (int, error) {
-	// if dmesgs {
-	// 	dmesg("%v: %s", origin(1), b)
-	// }
-	if _, err := os.Stdout.Write(b); err != nil {
-		return -1, err
-	}
-
-	return len(b), nil
 }
 
 func X__builtin_bzero(t *TLS, s uintptr, n types.Size_t) {
@@ -290,6 +285,10 @@ func X__builtin_clzl(t *TLS, n ulong) int32 {
 	if __ccgo_strace {
 		trc("t=%v n=%v, (%v:)", t, n, origin(2))
 	}
+	if unsafe.Sizeof(n) == 4 {
+		return int32(mbits.LeadingZeros32(uint32(n)))
+	}
+
 	return int32(mbits.LeadingZeros64(uint64(n)))
 }
 
@@ -533,6 +532,14 @@ func X__builtin_popcountl(t *TLS, x ulong) int32 {
 	return int32(mbits.OnesCount64(uint64(x)))
 }
 
+// int __builtin_popcountll (unsigned long long)
+func X__builtin_popcountll(t *TLS, x uint64) int32 {
+	if __ccgo_strace {
+		trc("t=%v x=%v, (%v:)", t, x, origin(2))
+	}
+	return int32(mbits.OnesCount64(uint64(x)))
+}
+
 // char * __builtin___strcpy_chk (char *dest, const char *src, size_t os);
 func X__builtin___strcpy_chk(t *TLS, dest, src uintptr, os types.Size_t) uintptr {
 	if __ccgo_strace {
@@ -657,7 +664,7 @@ func X__builtin_unreachable(t *TLS) {
 	if __ccgo_strace {
 		trc("t=%v, (%v:)", t, origin(2))
 	}
-	fmt.Fprintf(os.Stderr, "unrechable\n")
+	fmt.Fprintf(os.Stderr, "unreachable\n")
 	os.Stderr.Sync()
 	Xexit(t, 1)
 }
@@ -722,10 +729,13 @@ func X__builtin_object_size(t *TLS, p uintptr, typ int32) types.Size_t {
 	if __ccgo_strace {
 		trc("t=%v p=%v typ=%v, (%v:)", t, p, typ, origin(2))
 	}
-	return ^types.Size_t(0) //TODO frontend magic
+	switch typ {
+	case 0, 1:
+		return ^types.Size_t(0)
+	default:
+		return 0
+	}
 }
-
-var atomicLoadStore16 sync.Mutex
 
 func AtomicStoreNUint8(ptr uintptr, val uint8, memorder int32) {
 	a_store_8(ptr, val)
@@ -762,15 +772,7 @@ func Xqsort(t *TLS, base uintptr, nmemb, size types.Size_t, compar uintptr) {
 	if __ccgo_strace {
 		trc("t=%v base=%v size=%v compar=%v, (%v:)", t, base, size, compar, origin(2))
 	}
-	sort.Sort(&sorter{
-		len:  int(nmemb),
-		base: base,
-		sz:   uintptr(size),
-		f: (*struct {
-			f func(*TLS, uintptr, uintptr) int32
-		})(unsafe.Pointer(&struct{ uintptr }{compar})).f,
-		t: t,
-	})
+	qsort(t, base, uintptr(nmemb), uintptr(size), compar)
 }
 
 // void __assert_fail(const char * assertion, const char * file, unsigned int line, const char * function);
@@ -946,6 +948,15 @@ func X__builtin___vsnprintf_chk(t *TLS, str uintptr, maxlen types.Size_t, flag i
 	return Xsnprintf(t, str, maxlen, format, args)
 }
 
+// int __builtin___vsprintf_chk(char *s, int flag, size_t os, const char *format, va_list ap);
+func X__builtin___vsprintf_chk(t *TLS, s uintptr, flag int32, os types.Size_t, format, args uintptr) (r int32) {
+	if __ccgo_strace {
+		trc("t=%v s=%v flag=%v os=%v args=%v, (%v:)", t, s, flag, os, args, origin(2))
+		defer func() { trc("-> %v", r) }()
+	}
+	return Xvsprintf(t, s, format, args)
+}
+
 // int abs(int j);
 func Xabs(t *TLS, j int32) int32 {
 	if __ccgo_strace {
@@ -981,11 +992,69 @@ func Xllabs(tls *TLS, a int64) int64 {
 	return -a
 }
 
+// Tdiv_t is C's div_t.
+type Tdiv_t = struct {
+	Fquot int32
+	Frem  int32
+}
+
+// Tldiv_t is C's ldiv_t.
+type Tldiv_t = struct {
+	Fquot long
+	Frem  long
+}
+
+// div_t div(int num, int den);
+func Xdiv(tls *TLS, num, den int32) (r Tdiv_t) {
+	if __ccgo_strace {
+		trc("tls=%v num=%v den=%v, (%v:)", tls, num, den, origin(2))
+		defer func() { trc("-> %v", r) }()
+	}
+	return Tdiv_t{Fquot: num / den, Frem: num % den}
+}
+
+// ldiv_t ldiv(long num, long den);
+func Xldiv(tls *TLS, num, den long) (r Tldiv_t) {
+	if __ccgo_strace {
+		trc("tls=%v num=%v den=%v, (%v:)", tls, num, den, origin(2))
+		defer func() { trc("-> %v", r) }()
+	}
+	return Tldiv_t{Fquot: num / den, Frem: num % den}
+}
+
 func X__builtin_isnan(t *TLS, x float64) int32 {
 	if __ccgo_strace {
 		trc("t=%v x=%v, (%v:)", t, x, origin(2))
 	}
 	return Bool32(math.IsNaN(x))
+}
+
+// The illumos <math.h> defines signbit(x) as __builtin_signbit(x) != 0 for
+// every floating type.
+//
+// cc/v4 declares no __builtin_signbit*, so a call passes its argument promoted
+// to double: X__builtin_signbitf takes a float64 too. The promotion keeps the
+// sign.
+
+func X__builtin_signbit(t *TLS, x float64) int32 {
+	if __ccgo_strace {
+		trc("t=%v x=%v, (%v:)", t, x, origin(2))
+	}
+	return int32(math.Float64bits(x) >> 63)
+}
+
+func X__builtin_signbitf(t *TLS, x float64) int32 {
+	if __ccgo_strace {
+		trc("t=%v x=%v, (%v:)", t, x, origin(2))
+	}
+	return int32(math.Float64bits(x) >> 63)
+}
+
+func X__builtin_signbitl(t *TLS, x float64) int32 {
+	if __ccgo_strace {
+		trc("t=%v x=%v, (%v:)", t, x, origin(2))
+	}
+	return int32(math.Float64bits(x) >> 63)
 }
 
 func X__builtin_llabs(tls *TLS, a int64) int64 {
@@ -1318,6 +1387,237 @@ func X__builtin_round(t *TLS, x float64) float64 {
 	return math.Round(x)
 }
 
+// See https://gitlab.com/cznic/libc/-/issues/56 for the functions below.
+
+// double erf(double x)
+func Xerf(t *TLS, x float64) float64 {
+	if __ccgo_strace {
+		trc("t=%v x=%v, (%v:)", t, x, origin(2))
+	}
+	return math.Erf(x)
+}
+
+// double erfc(double x)
+func Xerfc(t *TLS, x float64) float64 {
+	if __ccgo_strace {
+		trc("t=%v x=%v, (%v:)", t, x, origin(2))
+	}
+	return math.Erfc(x)
+}
+
+// double exp2(double x)
+func Xexp2(t *TLS, x float64) float64 {
+	if __ccgo_strace {
+		trc("t=%v x=%v, (%v:)", t, x, origin(2))
+	}
+	return math.Exp2(x)
+}
+
+// double fdim(double x, double y)
+func Xfdim(t *TLS, x, y float64) float64 {
+	if __ccgo_strace {
+		trc("t=%v x=%v y=%v, (%v:)", t, x, y, origin(2))
+	}
+	if math.IsNaN(x) || math.IsNaN(y) {
+		return math.NaN()
+	}
+
+	if x > y {
+		return x - y
+	}
+
+	return 0
+}
+
+// double fma(double x, double y, double z)
+func Xfma(t *TLS, x, y, z float64) float64 {
+	if __ccgo_strace {
+		trc("t=%v x=%v y=%v z=%v, (%v:)", t, x, y, z, origin(2))
+	}
+	return math.FMA(x, y, z)
+}
+
+func X__builtin_fma(t *TLS, x, y, z float64) float64 {
+	return Xfma(t, x, y, z)
+}
+
+// int ilogb(double x)
+func Xilogb(t *TLS, x float64) int32 {
+	if __ccgo_strace {
+		trc("t=%v x=%v, (%v:)", t, x, origin(2))
+	}
+	switch {
+	case math.IsNaN(x), x == 0:
+		return math.MinInt32 // FP_ILOGBNAN, FP_ILOGB0
+	case math.IsInf(x, 0):
+		return math.MaxInt32
+	}
+
+	return int32(math.Ilogb(x))
+}
+
+// double lgamma(double x)
+//
+// The sign of gamma(x) is not reported, this port has no signgam.
+func Xlgamma(t *TLS, x float64) float64 {
+	if __ccgo_strace {
+		trc("t=%v x=%v, (%v:)", t, x, origin(2))
+	}
+	r, _ := math.Lgamma(x)
+	return r
+}
+
+// double logb(double x)
+func Xlogb(t *TLS, x float64) float64 {
+	if __ccgo_strace {
+		trc("t=%v x=%v, (%v:)", t, x, origin(2))
+	}
+	return math.Logb(x)
+}
+
+// double nextafter(double x, double y)
+func Xnextafter(t *TLS, x, y float64) float64 {
+	if __ccgo_strace {
+		trc("t=%v x=%v y=%v, (%v:)", t, x, y, origin(2))
+	}
+	return math.Nextafter(x, y)
+}
+
+// float nextafterf(float x, float y)
+func Xnextafterf(t *TLS, x, y float32) float32 {
+	if __ccgo_strace {
+		trc("t=%v x=%v y=%v, (%v:)", t, x, y, origin(2))
+	}
+	return math.Nextafter32(x, y)
+}
+
+// double nexttoward(double x, long double y)
+func Xnexttoward(t *TLS, x, y float64) float64 {
+	if __ccgo_strace {
+		trc("t=%v x=%v y=%v, (%v:)", t, x, y, origin(2))
+	}
+	return math.Nextafter(x, y)
+}
+
+// double remainder(double x, double y)
+func Xremainder(t *TLS, x, y float64) float64 {
+	if __ccgo_strace {
+		trc("t=%v x=%v y=%v, (%v:)", t, x, y, origin(2))
+	}
+	return math.Remainder(x, y)
+}
+
+// double remquo(double x, double y, int *quo)
+//
+// Transliterated from musl src/math/remquo.c.
+func Xremquo(t *TLS, x, y float64, quo uintptr) float64 {
+	if __ccgo_strace {
+		trc("t=%v x=%v y=%v quo=%v, (%v:)", t, x, y, quo, origin(2))
+	}
+	ux := math.Float64bits(x)
+	uy := math.Float64bits(y)
+	ex := int(ux >> 52 & 0x7ff)
+	ey := int(uy >> 52 & 0x7ff)
+	sx := ux >> 63
+	sy := uy >> 63
+	var q uint32
+	var i uint64
+	uxi := ux
+
+	*(*int32)(unsafe.Pointer(quo)) = 0
+	if uy<<1 == 0 || math.IsNaN(y) || ex == 0x7ff {
+		return (x * y) / (x * y)
+	}
+
+	if ux<<1 == 0 {
+		return x
+	}
+
+	// normalize x and y
+	if ex == 0 {
+		for i = uxi << 12; i>>63 == 0; i <<= 1 {
+			ex--
+		}
+		uxi <<= uint(-ex + 1)
+	} else {
+		uxi &= ^uint64(0) >> 12
+		uxi |= 1 << 52
+	}
+	if ey == 0 {
+		for i = uy << 12; i>>63 == 0; i <<= 1 {
+			ey--
+		}
+		uy <<= uint(-ey + 1)
+	} else {
+		uy &= ^uint64(0) >> 12
+		uy |= 1 << 52
+	}
+
+	if ex < ey {
+		if ex+1 != ey {
+			return x
+		}
+	} else {
+		// x mod y
+		for ; ex > ey; ex-- {
+			i = uxi - uy
+			if i>>63 == 0 {
+				uxi = i
+				q++
+			}
+			uxi <<= 1
+			q <<= 1
+		}
+		i = uxi - uy
+		if i>>63 == 0 {
+			uxi = i
+			q++
+		}
+		if uxi == 0 {
+			ex = -60
+		} else {
+			for ; uxi>>52 == 0; uxi <<= 1 {
+				ex--
+			}
+		}
+	}
+
+	// scale result and decide between |x| and |x|-|y|
+	if ex > 0 {
+		uxi -= 1 << 52
+		uxi |= uint64(ex) << 52
+	} else {
+		uxi >>= uint(-ex + 1)
+	}
+	x = math.Float64frombits(uxi)
+	if sy != 0 {
+		y = -y
+	}
+	if ex == ey || (ex+1 == ey && (2*x > y || (2*x == y && q%2 != 0))) {
+		x -= y
+		q++
+	}
+	q &= 0x7fffffff
+	if sx^sy != 0 {
+		*(*int32)(unsafe.Pointer(quo)) = -int32(q)
+	} else {
+		*(*int32)(unsafe.Pointer(quo)) = int32(q)
+	}
+	if sx != 0 {
+		return -x
+	}
+
+	return x
+}
+
+// double tgamma(double x)
+func Xtgamma(t *TLS, x float64) float64 {
+	if __ccgo_strace {
+		trc("t=%v x=%v, (%v:)", t, x, origin(2))
+	}
+	return math.Gamma(x)
+}
+
 func X__builtin_roundf(t *TLS, x float32) float32 {
 	if __ccgo_strace {
 		trc("t=%v x=%v, (%v:)", t, x, origin(2))
@@ -1480,18 +1780,11 @@ func Xstrncpy(t *TLS, dest, src uintptr, n types.Size_t) (r uintptr) {
 		trc("t=%v src=%v n=%v, (%v:)", t, src, n, origin(2))
 		defer func() { trc("-> %v", r) }()
 	}
-	r = dest
-	for c := *(*int8)(unsafe.Pointer(src)); c != 0 && n > 0; n-- {
-		*(*int8)(unsafe.Pointer(dest)) = c
-		dest++
-		src++
-		c = *(*int8)(unsafe.Pointer(src))
-	}
-	for ; uintptr(n) > 0; n-- {
-		*(*int8)(unsafe.Pointer(dest)) = 0
-		dest++
-	}
-	return r
+	k := strnlen(src, n)
+	d := unsafe.Slice((*byte)(unsafe.Pointer(dest)), n)
+	copy(d, unsafe.Slice((*byte)(unsafe.Pointer(src)), k))
+	clear(d[k:])
+	return dest
 }
 
 // char * __builtin___strncpy_chk (char *dest, const char *src, size_t n, size_t os);
@@ -1521,22 +1814,6 @@ func Xstrcmp(t *TLS, s1, s2 uintptr) int32 {
 			return int32(ch1) - int32(ch2)
 		}
 	}
-}
-
-// size_t strlen(const char *s)
-func Xstrlen(t *TLS, s uintptr) (r types.Size_t) {
-	if __ccgo_strace {
-		trc("t=%v s=%v, (%v:)", t, s, origin(2))
-		defer func() { trc("-> %v", r) }()
-	}
-	if s == 0 {
-		return 0
-	}
-
-	for ; *(*int8)(unsafe.Pointer(s)) != 0; s++ {
-		r++
-	}
-	return r
 }
 
 // char *strcat(char *dest, const char *src)
@@ -1598,15 +1875,19 @@ func Xstrcpy(t *TLS, dest, src uintptr) (r uintptr) {
 		defer func() { trc("-> %v", r) }()
 	}
 	r = dest
-	// src0 := src
-	for ; ; dest++ {
-		c := *(*int8)(unsafe.Pointer(src))
-		src++
-		*(*int8)(unsafe.Pointer(dest)) = c
+	// Short strings are cheaper to copy bytewise than to scan twice.
+	for i := 0; i < 16; i++ {
+		c := *(*byte)(unsafe.Pointer(src + uintptr(i)))
+		*(*byte)(unsafe.Pointer(dest + uintptr(i))) = c
 		if c == 0 {
 			return r
 		}
 	}
+	dest += 16
+	src += 16
+	n := strlen(src) + 1
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(dest)), n), unsafe.Slice((*byte)(unsafe.Pointer(src)), n))
+	return r
 }
 
 // char *strchr(const char *s, int c)
@@ -1614,18 +1895,25 @@ func Xstrchr(t *TLS, s uintptr, c int32) uintptr {
 	if __ccgo_strace {
 		trc("t=%v s=%v c=%v, (%v:)", t, s, c, origin(2))
 	}
-	for {
-		ch2 := *(*byte)(unsafe.Pointer(s))
-		if ch2 == byte(c) {
+	// Short strings are cheaper to scan bytewise than twice.
+	for i := 0; i < 16; i++ {
+		ch := *(*byte)(unsafe.Pointer(s))
+		if ch == byte(c) {
 			return s
 		}
 
-		if ch2 == 0 {
+		if ch == 0 {
 			return 0
 		}
 
 		s++
 	}
+	// The scan includes the NUL so that c == 0 finds the terminator.
+	if i := bytes.IndexByte(unsafe.Slice((*byte)(unsafe.Pointer(s)), strlen(s)+1), byte(c)); i >= 0 {
+		return s + uintptr(i)
+	}
+
+	return 0
 }
 
 // char *strrchr(const char *s, int c)
@@ -1634,17 +1922,12 @@ func Xstrrchr(t *TLS, s uintptr, c int32) (r uintptr) {
 		trc("t=%v s=%v c=%v, (%v:)", t, s, c, origin(2))
 		defer func() { trc("-> %v", r) }()
 	}
-	for {
-		ch2 := *(*byte)(unsafe.Pointer(s))
-		if ch2 == 0 {
-			return r
-		}
-
-		if ch2 == byte(c) {
-			r = s
-		}
-		s++
+	// the terminating NUL is part of the string and matches c == 0
+	n := Xstrlen(t, s)
+	if i := bytes.LastIndexByte(unsafe.Slice((*byte)(unsafe.Pointer(s)), n+1), byte(c)); i >= 0 {
+		return s + uintptr(i)
 	}
+	return 0
 }
 
 // void *memset(void *s, int c, size_t n)
@@ -1752,20 +2035,7 @@ func Xmemcmp(t *TLS, s1, s2 uintptr, n types.Size_t) int32 {
 	if __ccgo_strace {
 		trc("t=%v s2=%v n=%v, (%v:)", t, s2, n, origin(2))
 	}
-	for ; n != 0; n-- {
-		c1 := *(*byte)(unsafe.Pointer(s1))
-		s1++
-		c2 := *(*byte)(unsafe.Pointer(s2))
-		s2++
-		if c1 < c2 {
-			return -1
-		}
-
-		if c1 > c2 {
-			return 1
-		}
-	}
-	return 0
+	return memcmp(s1, s2, Tsize_t(n))
 }
 
 // void *memchr(const void *s, int c, size_t n);
@@ -1773,12 +2043,16 @@ func Xmemchr(t *TLS, s uintptr, c int32, n types.Size_t) uintptr {
 	if __ccgo_strace {
 		trc("t=%v s=%v c=%v n=%v, (%v:)", t, s, c, n, origin(2))
 	}
-	for ; n != 0; n-- {
-		if *(*byte)(unsafe.Pointer(s)) == byte(c) {
-			return s
+	// Scan in chunks that end at 4096-byte boundaries so n larger than the
+	// object (up to SIZE_MAX) never reads a page past the first match.
+	for n != 0 {
+		chunk := min(4096-s%4096, uintptr(n))
+		if i := bytes.IndexByte(unsafe.Slice((*byte)(unsafe.Pointer(s)), chunk), byte(c)); i >= 0 {
+			return s + uintptr(i)
 		}
 
-		s++
+		s += chunk
+		n -= types.Size_t(chunk)
 	}
 	return 0
 }
@@ -1823,14 +2097,9 @@ func getenv(p uintptr, nm string) uintptr {
 			return 0
 		}
 
-		s := GoString(q)
-		a := strings.SplitN(s, "=", 2)
-		if len(a) != 2 {
-			panic(todo("%q %q %q", nm, s, a))
-		}
-
-		if a[0] == nm {
-			return q + uintptr(len(nm)) + 1
+		// compare in place, the environment is scanned on every localtime call
+		if n := cstrPrefix(q, nm); n == len(nm) && *(*byte)(unsafe.Pointer(q + uintptr(n))) == '=' {
+			return q + uintptr(n) + 1
 		}
 	}
 }
@@ -1840,11 +2109,10 @@ func Xstrstr(t *TLS, haystack, needle uintptr) uintptr {
 	if __ccgo_strace {
 		trc("t=%v needle=%v, (%v:)", t, needle, origin(2))
 	}
-	hs := GoString(haystack)
-	nd := GoString(needle)
-	if i := strings.Index(hs, nd); i >= 0 {
-		r := haystack + uintptr(i)
-		return r
+	hs := unsafe.Slice((*byte)(unsafe.Pointer(haystack)), strlen(haystack))
+	nd := unsafe.Slice((*byte)(unsafe.Pointer(needle)), strlen(needle))
+	if i := bytes.Index(hs, nd); i >= 0 {
+		return haystack + uintptr(i)
 	}
 
 	return 0
@@ -1931,40 +2199,279 @@ func Xatol(t *TLS, nptr uintptr) long {
 	}
 }
 
+// cstrPrefix returns the length of the common prefix of the C string p and s.
+func cstrPrefix(p uintptr, s string) int {
+	var i int
+	for i < len(s) && *(*byte)(unsafe.Pointer(p + uintptr(i))) == s[i] {
+		i++
+	}
+	return i
+}
+
+type tzLocation struct {
+	tz  string
+	loc *gotime.Location
+}
+
+// localLocation caches the location of the last TZ value, loading it reads the zoneinfo file.
+var localLocation atomic.Pointer[tzLocation]
+
 func getLocalLocation() (loc *gotime.Location) {
-	loc = gotime.Local
-	if r := getenv(Environ(), "TZ"); r != 0 {
-		zname := GoString(r)
-		zone, off := parseZone(zname)
-		loc = gotime.FixedZone(zone, -off)
-		loc2, _ := gotime.LoadLocation(zname)
-		if loc2 != nil {
-			loc = loc2
+	r := getenv(Environ(), "TZ")
+	if r == 0 {
+		return gotime.Local
+	}
+
+	if c := localLocation.Load(); c != nil && cstrPrefix(r, c.tz) == len(c.tz) && *(*byte)(unsafe.Pointer(r + uintptr(len(c.tz)))) == 0 {
+		return c.loc
+	}
+
+	zname := GoString(r)
+	switch loc2, err := gotime.LoadLocation(strings.TrimPrefix(zname, ":")); {
+	case err == nil:
+		// Try a zone name first: parseZone exits at characters like '-' that valid names
+		// such as America/Port-au-Prince contain. POSIX lets a name follow a colon.
+		loc = loc2
+	case strings.HasPrefix(zname, ":"):
+		// A colon never starts a POSIX rule, so a name that does not load means UTC.
+		loc = gotime.UTC
+	default:
+		if l, ok := posixTZLocation(zname); ok {
+			// A POSIX rule such as EST5EDT,M3.2.0,M11.1.0, DST transitions included.
+			loc = l
+			break
+		}
+
+		// Not a rule the time package accepts: keep the standard time part, or use
+		// UTC rather than end the process over a malformed TZ.
+		if zone, off, ok := parseZone(zname); ok {
+			loc = gotime.FixedZone(zone, -off)
+		} else {
+			loc = gotime.UTC
 		}
 	}
+	localLocation.Store(&tzLocation{tz: zname, loc: loc})
 	return loc
+}
 
+// posixTZBlock is one section of a TZif version 2 file: the header, with no
+// transitions and one local time type, then that type, offset 1 s and an empty
+// name. posixTZLocation uses it for both the 32-bit and the 64-bit section.
+var posixTZBlock = []byte{
+	'T', 'Z', 'i', 'f', '2', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, // UT/local indicators
+	0, 0, 0, 0, // standard/wall indicators
+	0, 0, 0, 0, // leap seconds
+	0, 0, 0, 0, // transitions
+	0, 0, 0, 1, // local time types
+	0, 0, 0, 1, // abbreviation bytes
+	0, 0, 0, 1, 0, 0, // offset 1 s, not DST, abbreviation at 0
+	0, // empty abbreviation
+}
+
+// posixTZLocation returns a Location for a POSIX TZ rule string such as
+// "CET-1CEST,M3.5.0,M10.5.0/3". It puts s in the footer of a TZif file without
+// transitions, which the time package evaluates for every instant, so DST
+// follows the rule. It reports false if the time package does not accept s:
+// then it falls back to the sentinel local time type.
+func posixTZLocation(s string) (*gotime.Location, bool) {
+	if s == "" || strings.ContainsRune(s, '\n') {
+		return nil, false
+	}
+
+	data := append(append([]byte(nil), posixTZBlock...), posixTZBlock...)
+	data = append(append(append(data, '\n'), s...), '\n')
+	loc, err := gotime.LoadLocationFromTZData(s, data)
+	if err != nil {
+		return nil, false
+	}
+
+	if name, off := gotime.Unix(0, 0).In(loc).Zone(); name == "" && off == 1 {
+		return nil, false
+	}
+
+	return loc, true
 }
 
 // time_t mktime(struct tm *tm);
-func Xmktime(t *TLS, ptm uintptr) time.Time_t {
+//
+// mktime reads tm as a local time, with fields outside their ranges, and
+// ignores tm_wday and tm_yday. A tm_isdst > 0 says DST is in effect and 0 says
+// it is not, which picks the offset of a wall time the zone repeats or skips;
+// a negative one lets the zone decide. On success mktime sets every field of tm
+// to the normalized time, as localtime_r does. If the result does not fit
+// time_t or tm_year, it returns -1, sets EOVERFLOW and leaves tm alone.
+func Xmktime(t *TLS, ptm uintptr) (r time.Time_t) {
 	if __ccgo_strace {
 		trc("t=%v ptm=%v, (%v:)", t, ptm, origin(2))
+		defer func() { trc("-> %v", r) }()
 	}
-	loc := getLocalLocation()
-	tt := gotime.Date(
-		int((*time.Tm)(unsafe.Pointer(ptm)).Ftm_year+1900),
-		gotime.Month((*time.Tm)(unsafe.Pointer(ptm)).Ftm_mon+1),
-		int((*time.Tm)(unsafe.Pointer(ptm)).Ftm_mday),
-		int((*time.Tm)(unsafe.Pointer(ptm)).Ftm_hour),
-		int((*time.Tm)(unsafe.Pointer(ptm)).Ftm_min),
-		int((*time.Tm)(unsafe.Pointer(ptm)).Ftm_sec),
-		0,
-		loc,
-	)
-	(*time.Tm)(unsafe.Pointer(ptm)).Ftm_wday = int32(tt.Weekday())
-	(*time.Tm)(unsafe.Pointer(ptm)).Ftm_yday = int32(tt.YearDay() - 1)
-	return time.Time_t(tt.Unix())
+	u, ok := mktime(t, ptm, unsafe.Sizeof(time.Time_t(0)) == 4)
+	if !ok {
+		return -1
+	}
+
+	return time.Time_t(u)
+}
+
+// mktime does the work of mktime for a time_t of 32 bits if time32 is set, else
+// of 64 bits.
+func mktime(t *TLS, ptm uintptr, time32 bool) (int64, bool) {
+	tm := (*time.Tm)(unsafe.Pointer(ptm))
+	// time.Date would normalize the fields too, but in int, which has 32 bits on
+	// 386 and arm, where tm_year INT_MAX and the carries would wrap.
+	sec, min, hour, day := int64(tm.Ftm_sec), int64(tm.Ftm_min), int64(tm.Ftm_hour), int64(tm.Ftm_mday)
+	min, sec = min+floorDiv(sec, 60), floorMod(sec, 60)
+	hour, min = hour+floorDiv(min, 60), floorMod(min, 60)
+	day, hour = day+floorDiv(hour, 24), floorMod(hour, 24)
+	year, mon := int64(tm.Ftm_year)+1900+floorDiv(int64(tm.Ftm_mon), 12), floorMod(int64(tm.Ftm_mon), 12)
+	if c := day / tmCycleDays; c != 0 {
+		day -= c * tmCycleDays
+		year += c * tmCycleYears
+	}
+	k := tmCyclesOfYear(year)
+	tt := gotime.Date(int(year-k*tmCycleYears), gotime.Month(mon)+1, int(day), int(hour), int(min), int(sec), 0, getLocalLocation())
+	if tm.Ftm_isdst >= 0 && tt.IsDST() != (tm.Ftm_isdst > 0) {
+		tt = mktimeOtherOffset(tt, tm.Ftm_isdst > 0)
+	}
+	u := tt.Unix() + k*tmCycleSecs
+	if y := int64(tt.Year()) + k*tmCycleYears - 1900; y != int64(int32(y)) || time32 && u != int64(int32(u)) {
+		t.setErrno(errno.EOVERFLOW)
+		return -1, false
+	}
+
+	setTm(tm, tt, k)
+	return u, true
+}
+
+// Go's time.Date takes, and Time.Year returns, the year as an int, which has
+// 32 bits on 386 and arm, while mktime and localtime_r reach years up to
+// tm_year INT_MAX. Times that far away are moved by whole 400-year Gregorian
+// cycles into the years 9970 to 10369, or -6430 to -6031 for the past, and
+// moved back after. A cycle is 146097 days, a whole number of weeks, so dates,
+// weekdays and leap days repeat exactly. So does the local time: that far from
+// the zone's transitions it follows the zone's yearly rule, or its first
+// offset before them.
+const (
+	tmCycleYears = 400
+	tmCycleDays  = 146097
+	tmCycleSecs  = tmCycleDays * 86400
+	tmFarYears   = 1 << 20 // well past any zone's transitions, well within 32 bits
+	tmFarSecs    = tmFarYears * 31556952
+)
+
+// tmCyclesOfYear returns the number of cycles to move year by.
+func tmCyclesOfYear(year int64) int64 {
+	switch {
+	case year > tmFarYears:
+		return (year - 9970) / tmCycleYears
+	case year < -tmFarYears:
+		return floorDiv(year+6430, tmCycleYears)
+	}
+	return 0
+}
+
+// tmCyclesOfSecs returns the number of cycles to move the time ut, in seconds
+// since the epoch, by.
+func tmCyclesOfSecs(ut int64) int64 {
+	switch {
+	case ut > tmFarSecs:
+		return ut/tmCycleSecs - 20
+	case ut < -tmFarSecs:
+		return floorDiv(ut, tmCycleSecs) + 21
+	}
+	return 0
+}
+
+func floorDiv(a, b int64) int64 {
+	q := a / b
+	if a%b != 0 && (a < 0) != (b < 0) {
+		q--
+	}
+	return q
+}
+
+func floorMod(a, b int64) int64 { return a - floorDiv(a, b)*b }
+
+// localtimeTm writes the local time at ut seconds since the epoch to tm, as
+// localtime_r does. If the time cannot be represented, because it is outside
+// the range musl accepts or its year does not fit tm_year, it writes nothing,
+// sets EOVERFLOW unless t is nil, and returns false.
+func localtimeTm(t *TLS, ut int64, tm *time.Tm) bool {
+	const max = math.MaxInt32 * 31622400 // as musl's __secs_to_tm
+	if ut >= -max && ut <= max {
+		k := tmCyclesOfSecs(ut)
+		tt := gotime.Unix(ut-k*tmCycleSecs, 0).In(getLocalLocation())
+		if y := int64(tt.Year()) + k*tmCycleYears - 1900; y == int64(int32(y)) {
+			setTm(tm, tt, k)
+			return true
+		}
+	}
+
+	if t != nil {
+		t.setErrno(errno.EOVERFLOW)
+	}
+	return false
+}
+
+// setTm writes the broken-down time tt, k cycles later, to tm, including the
+// zone fields where this struct tm has them. The year must fit tm_year.
+func setTm(tm *time.Tm, tt gotime.Time, k int64) {
+	name, off := tt.Zone()
+	tm.Ftm_sec = int32(tt.Second())
+	tm.Ftm_min = int32(tt.Minute())
+	tm.Ftm_hour = int32(tt.Hour())
+	tm.Ftm_mday = int32(tt.Day())
+	tm.Ftm_mon = int32(tt.Month() - 1)
+	tm.Ftm_year = int32(int64(tt.Year()) + k*tmCycleYears - 1900)
+	tm.Ftm_wday = int32(tt.Weekday())
+	tm.Ftm_yday = int32(tt.YearDay() - 1)
+	tm.Ftm_isdst = Bool32(tt.IsDST())
+	tmSetZone(tm, name, off)
+}
+
+var (
+	tzAbbrevMu sync.Mutex
+	tzAbbrevs  = map[string][]byte{}
+)
+
+// tzAbbrev returns the zone abbreviation s as a C string for tm_zone. Like the
+// system libcs, it keeps one copy of each abbreviation for the life of the
+// process. The copies are Go memory that the map keeps alive.
+func tzAbbrev(s string) uintptr {
+	tzAbbrevMu.Lock()
+
+	defer tzAbbrevMu.Unlock()
+
+	b, ok := tzAbbrevs[s]
+	if !ok {
+		b = append([]byte(s), 0)
+		tzAbbrevs[s] = b
+	}
+	return uintptr(unsafe.Pointer(&b[0]))
+}
+
+// mktimeOtherOffset returns the instant at which the wall clock shows what it
+// shows at tt, read with the offset of the zone period next to tt's whose DST
+// state is dst, as musl does with its opposite offset. It returns tt if neither
+// neighboring period has that state.
+func mktimeOtherOffset(tt gotime.Time, dst bool) gotime.Time {
+	_, off := tt.Zone()
+	start, end := tt.ZoneBounds()
+	var near []gotime.Time
+	if !start.IsZero() {
+		near = append(near, start.Add(-gotime.Second))
+	}
+	if !end.IsZero() {
+		near = append(near, end)
+	}
+	for _, u := range near {
+		if u = u.In(tt.Location()); u.IsDST() == dst {
+			_, o := u.Zone()
+			return tt.Add(gotime.Duration(off-o) * gotime.Second)
+		}
+	}
+	return tt
 }
 
 // char *strpbrk(const char *s, const char *accept);
@@ -2082,15 +2589,104 @@ func X_IO_putc(t *TLS, c int32, fp uintptr) int32 {
 	return Xputc(t, c, fp)
 }
 
+// The atexit and at_quick_exit handlers of the process.
+var (
+	atExitHandlersMu    sync.Mutex
+	atExitHandlers      []uintptr
+	atQuickExitHandlers []uintptr
+)
+
+// runProcessExitHandlers calls the C functions in *list, newest first, with
+// tls, removing each before calling it. A handler may register more handlers,
+// which run next, so no lock is held while one runs.
+func runProcessExitHandlers(tls *TLS, list *[]uintptr) {
+	if tls == nil {
+		tls = NewTLS()
+	}
+	for {
+		atExitHandlersMu.Lock()
+		n := len(*list)
+		if n == 0 {
+			atExitHandlersMu.Unlock()
+			return
+		}
+
+		f := (*list)[n-1]
+		*list = (*list)[:n-1]
+		atExitHandlersMu.Unlock()
+		(*(*func(*TLS))(unsafe.Pointer(&struct{ uintptr }{f})))(tls)
+	}
+}
+
 // int atexit(void (*function)(void));
+//
+// atexit registers function with the process, or with t under SetExitUnwind.
 func Xatexit(t *TLS, function uintptr) int32 {
 	if __ccgo_strace {
 		trc("t=%v function=%v, (%v:)", t, function, origin(2))
 	}
-	AtExit(func() {
-		(*struct{ f func(*TLS) })(unsafe.Pointer(&struct{ uintptr }{function})).f(t)
-	})
+	if t != nil && t.exitUnwind {
+		t.atExit = append(t.atExit, function)
+		return 0
+	}
+
+	atExitHandlersMu.Lock()
+	atExitHandlers = append(atExitHandlers, function)
+	atExitHandlersMu.Unlock()
 	return 0
+}
+
+// int at_quick_exit(void (*function)(void));
+//
+// at_quick_exit registers function with the process, which has room for 32
+// handlers, as in musl, or with t under SetExitUnwind.
+func Xat_quick_exit(t *TLS, function uintptr) int32 {
+	if __ccgo_strace {
+		trc("t=%v function=%v, (%v:)", t, function, origin(2))
+	}
+	if t != nil && t.exitUnwind {
+		t.atQuickExit = append(t.atQuickExit, function)
+		return 0
+	}
+
+	atExitHandlersMu.Lock()
+
+	defer atExitHandlersMu.Unlock()
+
+	if len(atQuickExitHandlers) == 32 {
+		return -1
+	}
+
+	atQuickExitHandlers = append(atQuickExitHandlers, function)
+	return 0
+}
+
+// void quick_exit(int status);
+//
+// quick_exit runs the at_quick_exit handlers of the process, newest first,
+// with t, and ends the process without flushing the stdio streams. See also
+// SetExitUnwind.
+func Xquick_exit(t *TLS, status int32) {
+	if __ccgo_strace {
+		trc("t=%v status=%v, (%v:)", t, status, origin(2))
+	}
+	if t != nil && t.exitUnwind {
+		t.runExitHandlers(&t.atQuickExit)
+		panic(ExitError{Status: status})
+	}
+
+	runProcessExitHandlers(t, &atQuickExitHandlers)
+	X_exit(nil, status)
+}
+
+// void _Exit(int status);
+//
+// See also SetExitUnwind.
+func X_Exit(t *TLS, status int32) {
+	if __ccgo_strace {
+		trc("t=%v status=%v, (%v:)", t, status, origin(2))
+	}
+	X_exit(t, status)
 }
 
 // int vasprintf(char **strp, const char *fmt, va_list ap);
@@ -2185,6 +2781,22 @@ func AtomicStorePFloat64(addr uintptr, val float64) {
 	atomic.StoreUint64((*uint64)(unsafe.Pointer(addr)), math.Float64bits(val))
 }
 
+func AtomicStorePInt8(addr uintptr, val int8) {
+	a_store_8(addr, byte(val))
+}
+
+func AtomicStorePInt16(addr uintptr, val int16) {
+	a_store_16(addr, uint16(val))
+}
+
+func AtomicStorePUint8(addr uintptr, val uint8) {
+	a_store_8(addr, val)
+}
+
+func AtomicStorePUint16(addr uintptr, val uint16) {
+	a_store_16(addr, val)
+}
+
 func AtomicAddInt32(addr *int32, delta int32) (new int32)     { return atomic.AddInt32(addr, delta) }
 func AtomicAddInt64(addr *int64, delta int64) (new int64)     { return atomic.AddInt64(addr, delta) }
 func AtomicAddUint32(addr *uint32, delta uint32) (new uint32) { return atomic.AddUint32(addr, delta) }
@@ -2247,33 +2859,6 @@ func Xmblen(t *TLS, s uintptr, n types.Size_t) int32 {
 	panic(todo(""))
 }
 
-// ssize_t readv(int fd, const struct iovec *iov, int iovcnt);
-func Xreadv(t *TLS, fd int32, iov uintptr, iovcnt int32) types.Ssize_t {
-	if __ccgo_strace {
-		trc("t=%v fd=%v iov=%v iovcnt=%v, (%v:)", t, fd, iov, iovcnt, origin(2))
-	}
-	panic(todo(""))
-}
-
-// int openpty(int *amaster, int *aslave, char *name,
-//
-//	const struct termios *termp,
-//	const struct winsize *winp);
-func Xopenpty(t *TLS, amaster, aslave, name, termp, winp uintptr) int32 {
-	if __ccgo_strace {
-		trc("t=%v winp=%v, (%v:)", t, winp, origin(2))
-	}
-	panic(todo(""))
-}
-
-// pid_t setsid(void);
-func Xsetsid(t *TLS) types.Pid_t {
-	if __ccgo_strace {
-		trc("t=%v, (%v:)", t, origin(2))
-	}
-	panic(todo(""))
-}
-
 // int pselect(int nfds, fd_set *readfds, fd_set *writefds,
 //
 //	fd_set *exceptfds, const struct timespec *timeout,
@@ -2281,14 +2866,6 @@ func Xsetsid(t *TLS) types.Pid_t {
 func Xpselect(t *TLS, nfds int32, readfds, writefds, exceptfds, timeout, sigmask uintptr) int32 {
 	if __ccgo_strace {
 		trc("t=%v nfds=%v sigmask=%v, (%v:)", t, nfds, sigmask, origin(2))
-	}
-	panic(todo(""))
-}
-
-// int kill(pid_t pid, int sig);
-func Xkill(t *TLS, pid types.Pid_t, sig int32) int32 {
-	if __ccgo_strace {
-		trc("t=%v pid=%v sig=%v, (%v:)", t, pid, sig, origin(2))
 	}
 	panic(todo(""))
 }
@@ -2305,14 +2882,6 @@ func Xtcsendbreak(t *TLS, fd, duration int32) int32 {
 func Xwcwidth(t *TLS, c wchar_t) int32 {
 	if __ccgo_strace {
 		trc("t=%v c=%v, (%v:)", t, c, origin(2))
-	}
-	panic(todo(""))
-}
-
-// int clock_gettime(clockid_t clk_id, struct timespec *tp);
-func Xclock_gettime(t *TLS, clk_id int32, tp uintptr) int32 {
-	if __ccgo_strace {
-		trc("t=%v clk_id=%v tp=%v, (%v:)", t, clk_id, tp, origin(2))
 	}
 	panic(todo(""))
 }
@@ -2433,11 +3002,12 @@ func X__sync_sub_and_fetch_uint32(t *TLS, p uintptr, v uint32) uint32 {
 }
 
 // int sched_yield(void);
-func Xsched_yield(t *TLS) {
+func Xsched_yield(t *TLS) int32 {
 	if __ccgo_strace {
 		trc("t=%v, (%v:)", t, origin(2))
 	}
 	runtime.Gosched()
+	return 0
 }
 
 // int getc(FILE *stream);
@@ -2446,33 +3016,6 @@ func Xgetc(t *TLS, stream uintptr) int32 {
 		trc("t=%v stream=%v, (%v:)", t, stream, origin(2))
 	}
 	return Xfgetc(t, stream)
-}
-
-// char *fgets(char *s, int size, FILE *stream);
-func Xfgets(t *TLS, s uintptr, size int32, stream uintptr) uintptr {
-	if __ccgo_strace {
-		trc("t=%v s=%v size=%v stream=%v, (%v:)", t, s, size, stream, origin(2))
-	}
-	var b []byte
-out:
-	for ; size > 0; size-- {
-		switch c := Xfgetc(t, stream); c {
-		case '\n':
-			b = append(b, byte(c))
-			break out
-		case stdio.EOF:
-			break out
-		default:
-			b = append(b, byte(c))
-		}
-	}
-	if len(b) == 0 {
-		return 0
-	}
-
-	b = append(b, 0)
-	copy((*RawMem)(unsafe.Pointer(s))[:len(b):len(b)], b)
-	return s
 }
 
 // void bzero(void *s, size_t n);
@@ -2526,10 +3069,7 @@ func X__builtin_isunordered(t *TLS, a, b float64) int32 {
 }
 
 func AtomicLoadNUint16(ptr uintptr, memorder int32) uint16 {
-	atomicLoadStore16.Lock()
-	r := *(*uint16)(unsafe.Pointer(ptr))
-	atomicLoadStore16.Unlock()
-	return r
+	return uint16(a_load_16(ptr))
 }
 
 func PreIncAtomicInt32P(p uintptr, d int32) int32 {
@@ -2644,4 +3184,973 @@ func Xlrint(tls *TLS, x float64) (r long) {
 		defer func() { trc("-> %v", r) }()
 	}
 	return long(Xrint(tls, x))
+}
+
+func X__builtin_trunc(tls *TLS, x float64) (r float64) {
+	return Xtrunc(tls, x)
+}
+
+func X__builtin_fmin(tls *TLS, x float64, y float64) (r float64) {
+	return Xfmin(tls, x, y)
+}
+
+func Xfmin(tls *TLS, x float64, y float64) (r float64) {
+	if __ccgo_strace {
+		trc("tls=%v x=%v y=%v, (%v:)", tls, x, y, origin(2))
+		defer func() { trc("-> %v", r) }()
+	}
+	bp := tls.Alloc(16)
+	defer tls.Free(16)
+	var v1, v10, v3, v5, v7 uint64
+	var v12, v9 float64
+	var _ /* __u at bp+0 */ struct {
+		F__i [0]uint64
+		F__f float64
+	}
+	_, _, _, _, _, _, _ = v1, v10, v12, v3, v5, v7, v9
+	*(*float64)(unsafe.Pointer(bp)) = x
+	v1 = *(*uint64)(unsafe.Pointer(bp))
+	goto _2
+_2:
+	if BoolInt32(v1&(-Uint64FromUint64(1)>>Int32FromInt32(1)) > Uint64FromUint64(0x7ff)<<Int32FromInt32(52)) != 0 {
+		return y
+	}
+	*(*float64)(unsafe.Pointer(bp)) = y
+	v3 = *(*uint64)(unsafe.Pointer(bp))
+	goto _4
+_4:
+	if BoolInt32(v3&(-Uint64FromUint64(1)>>Int32FromInt32(1)) > Uint64FromUint64(0x7ff)<<Int32FromInt32(52)) != 0 {
+		return x
+	}
+	/* handle signed zeros, see C99 Annex F.9.9.2 */
+	*(*float64)(unsafe.Pointer(bp)) = x
+	v5 = *(*uint64)(unsafe.Pointer(bp))
+	goto _6
+_6:
+	*(*float64)(unsafe.Pointer(bp)) = y
+	v7 = *(*uint64)(unsafe.Pointer(bp))
+	goto _8
+_8:
+	if Int32FromUint64(v5>>Int32FromInt32(63)) != Int32FromUint64(v7>>Int32FromInt32(63)) {
+		*(*float64)(unsafe.Pointer(bp)) = x
+		v10 = *(*uint64)(unsafe.Pointer(bp))
+		goto _11
+	_11:
+		if Int32FromUint64(v10>>Int32FromInt32(63)) != 0 {
+			v9 = x
+		} else {
+			v9 = y
+		}
+		return v9
+	}
+	if x < y {
+		v12 = x
+	} else {
+		v12 = y
+	}
+	return v12
+}
+
+func Xfminf(tls *TLS, x float32, y float32) (r float32) {
+	if __ccgo_strace {
+		trc("tls=%v x=%v y=%v, (%v:)", tls, x, y, origin(2))
+		defer func() { trc("-> %v", r) }()
+	}
+	bp := tls.Alloc(16)
+	defer tls.Free(16)
+	var v1, v10, v3, v5, v7 uint32
+	var v12, v9 float32
+	var _ /* __u at bp+0 */ struct {
+		F__i [0]uint32
+		F__f float32
+	}
+	_, _, _, _, _, _, _ = v1, v10, v12, v3, v5, v7, v9
+	*(*float32)(unsafe.Pointer(bp)) = x
+	v1 = *(*uint32)(unsafe.Pointer(bp))
+	goto _2
+_2:
+	if BoolInt32(v1&uint32(0x7fffffff) > uint32(0x7f800000)) != 0 {
+		return y
+	}
+	*(*float32)(unsafe.Pointer(bp)) = y
+	v3 = *(*uint32)(unsafe.Pointer(bp))
+	goto _4
+_4:
+	if BoolInt32(v3&uint32(0x7fffffff) > uint32(0x7f800000)) != 0 {
+		return x
+	}
+	/* handle signed zeros, see C99 Annex F.9.9.2 */
+	*(*float32)(unsafe.Pointer(bp)) = x
+	v5 = *(*uint32)(unsafe.Pointer(bp))
+	goto _6
+_6:
+	*(*float32)(unsafe.Pointer(bp)) = y
+	v7 = *(*uint32)(unsafe.Pointer(bp))
+	goto _8
+_8:
+	if Int32FromUint32(v5>>Int32FromInt32(31)) != Int32FromUint32(v7>>Int32FromInt32(31)) {
+		*(*float32)(unsafe.Pointer(bp)) = x
+		v10 = *(*uint32)(unsafe.Pointer(bp))
+		goto _11
+	_11:
+		if Int32FromUint32(v10>>Int32FromInt32(31)) != 0 {
+			v9 = x
+		} else {
+			v9 = y
+		}
+		return v9
+	}
+	if x < y {
+		v12 = x
+	} else {
+		v12 = y
+	}
+	return v12
+}
+
+func Xfminl(tls *TLS, x float64, y float64) (r float64) {
+	if __ccgo_strace {
+		trc("tls=%v x=%v y=%v, (%v:)", tls, x, y, origin(2))
+		defer func() { trc("-> %v", r) }()
+	}
+	return Xfmin(tls, x, y)
+}
+
+func Xfmax(tls *TLS, x float64, y float64) (r float64) {
+	if __ccgo_strace {
+		trc("tls=%v x=%v y=%v, (%v:)", tls, x, y, origin(2))
+		defer func() { trc("-> %v", r) }()
+	}
+	bp := tls.Alloc(16)
+	defer tls.Free(16)
+	var v1, v10, v3, v5, v7 uint64
+	var v12, v9 float64
+	var _ /* __u at bp+0 */ struct {
+		F__i [0]uint64
+		F__f float64
+	}
+	_, _, _, _, _, _, _ = v1, v10, v12, v3, v5, v7, v9
+	*(*float64)(unsafe.Pointer(bp)) = x
+	v1 = *(*uint64)(unsafe.Pointer(bp))
+	goto _2
+_2:
+	if BoolInt32(v1&(-Uint64FromUint64(1)>>Int32FromInt32(1)) > Uint64FromUint64(0x7ff)<<Int32FromInt32(52)) != 0 {
+		return y
+	}
+	*(*float64)(unsafe.Pointer(bp)) = y
+	v3 = *(*uint64)(unsafe.Pointer(bp))
+	goto _4
+_4:
+	if BoolInt32(v3&(-Uint64FromUint64(1)>>Int32FromInt32(1)) > Uint64FromUint64(0x7ff)<<Int32FromInt32(52)) != 0 {
+		return x
+	}
+	/* handle signed zeros, see C99 Annex F.9.9.2 */
+	*(*float64)(unsafe.Pointer(bp)) = x
+	v5 = *(*uint64)(unsafe.Pointer(bp))
+	goto _6
+_6:
+	*(*float64)(unsafe.Pointer(bp)) = y
+	v7 = *(*uint64)(unsafe.Pointer(bp))
+	goto _8
+_8:
+	if Int32FromUint64(v5>>Int32FromInt32(63)) != Int32FromUint64(v7>>Int32FromInt32(63)) {
+		*(*float64)(unsafe.Pointer(bp)) = x
+		v10 = *(*uint64)(unsafe.Pointer(bp))
+		goto _11
+	_11:
+		if Int32FromUint64(v10>>Int32FromInt32(63)) != 0 {
+			v9 = y
+		} else {
+			v9 = x
+		}
+		return v9
+	}
+	if x < y {
+		v12 = y
+	} else {
+		v12 = x
+	}
+	return v12
+}
+
+func Xfmaxf(tls *TLS, x float32, y float32) (r float32) {
+	if __ccgo_strace {
+		trc("tls=%v x=%v y=%v, (%v:)", tls, x, y, origin(2))
+		defer func() { trc("-> %v", r) }()
+	}
+	bp := tls.Alloc(16)
+	defer tls.Free(16)
+	var v1, v10, v3, v5, v7 uint32
+	var v12, v9 float32
+	var _ /* __u at bp+0 */ struct {
+		F__i [0]uint32
+		F__f float32
+	}
+	_, _, _, _, _, _, _ = v1, v10, v12, v3, v5, v7, v9
+	*(*float32)(unsafe.Pointer(bp)) = x
+	v1 = *(*uint32)(unsafe.Pointer(bp))
+	goto _2
+_2:
+	if BoolInt32(v1&uint32(0x7fffffff) > uint32(0x7f800000)) != 0 {
+		return y
+	}
+	*(*float32)(unsafe.Pointer(bp)) = y
+	v3 = *(*uint32)(unsafe.Pointer(bp))
+	goto _4
+_4:
+	if BoolInt32(v3&uint32(0x7fffffff) > uint32(0x7f800000)) != 0 {
+		return x
+	}
+	/* handle signed zeroes, see C99 Annex F.9.9.2 */
+	*(*float32)(unsafe.Pointer(bp)) = x
+	v5 = *(*uint32)(unsafe.Pointer(bp))
+	goto _6
+_6:
+	*(*float32)(unsafe.Pointer(bp)) = y
+	v7 = *(*uint32)(unsafe.Pointer(bp))
+	goto _8
+_8:
+	if Int32FromUint32(v5>>Int32FromInt32(31)) != Int32FromUint32(v7>>Int32FromInt32(31)) {
+		*(*float32)(unsafe.Pointer(bp)) = x
+		v10 = *(*uint32)(unsafe.Pointer(bp))
+		goto _11
+	_11:
+		if Int32FromUint32(v10>>Int32FromInt32(31)) != 0 {
+			v9 = y
+		} else {
+			v9 = x
+		}
+		return v9
+	}
+	if x < y {
+		v12 = y
+	} else {
+		v12 = x
+	}
+	return v12
+}
+
+func Xfmaxl(tls *TLS, x float64, y float64) (r float64) {
+	if __ccgo_strace {
+		trc("tls=%v x=%v y=%v, (%v:)", tls, x, y, origin(2))
+		defer func() { trc("-> %v", r) }()
+	}
+	return Xfmax(tls, x, y)
+}
+
+func X__builtin_fmax(tls *TLS, x float64, y float64) (r float64) {
+	return Xfmax(tls, x, y)
+}
+
+func Xexpm1(tls *TLS, x3 float64) (r float64) {
+	if __ccgo_strace {
+		trc("tls=%v x3=%v, (%v:)", tls, x3, origin(2))
+		defer func() { trc("-> %v", r) }()
+	}
+	bp := tls.Alloc(16)
+	defer tls.Free(16)
+	var c, e, hfx, hi, hxs, lo, r1, t, twopk, y3 Tdouble_t
+	var hx Tuint32_t
+	var k, sign int32
+	var y float32
+	var y1, y2, v3 float64
+	var v1 uint64
+	var _ /* __u at bp+0 */ struct {
+		F__i [0]uint64
+		F__f float64
+	}
+	var _ /* u at bp+8 */ struct {
+		Fi [0]Tuint64_t
+		Ff float64
+	}
+	_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ = c, e, hfx, hi, hx, hxs, k, lo, r1, sign, t, twopk, y, y1, y2, y3, v1, v3
+	*(*struct {
+		Fi [0]Tuint64_t
+		Ff float64
+	})(unsafe.Pointer(bp + 8)) = struct {
+		Fi [0]Tuint64_t
+		Ff float64
+	}{}
+	*(*float64)(unsafe.Pointer(bp + 8)) = x3
+	hx = uint32(*(*Tuint64_t)(unsafe.Pointer(bp + 8)) >> int32(32) & uint64(0x7fffffff))
+	sign = Int32FromUint64(*(*Tuint64_t)(unsafe.Pointer(bp + 8)) >> int32(63))
+	/* filter out huge and non-finite argument */
+	if hx >= uint32(0x4043687A) { /* if |x|>=56*ln2 */
+		*(*float64)(unsafe.Pointer(bp)) = x3
+		v1 = *(*uint64)(unsafe.Pointer(bp))
+		goto _2
+	_2:
+		if BoolInt32(v1&(-Uint64FromUint64(1)>>Int32FromInt32(1)) > Uint64FromUint64(0x7ff)<<Int32FromInt32(52)) != 0 {
+			return x3
+		}
+		if sign != 0 {
+			return float64(-Int32FromInt32(1))
+		}
+		if x3 > _o_threshold {
+			x3 *= float64(8.98846567431158e+307)
+			return x3
+		}
+	}
+	/* argument reduction */
+	if hx > uint32(0x3fd62e42) { /* if  |x| > 0.5 ln2 */
+		if hx < uint32(0x3FF0A2B2) { /* and |x| < 1.5 ln2 */
+			if !(sign != 0) {
+				hi = x3 - _ln2_hi
+				lo = _ln2_lo
+				k = int32(1)
+			} else {
+				hi = x3 + _ln2_hi
+				lo = -_ln2_lo
+				k = -int32(1)
+			}
+		} else {
+			if sign != 0 {
+				v3 = -Float64FromFloat64(0.5)
+			} else {
+				v3 = float64(0.5)
+			}
+			k = int32(float64(_invln2*x3) + v3)
+			t = float64(k)
+			hi = x3 - float64(t*_ln2_hi) /* t*ln2_hi is exact here */
+			lo = Tdouble_t(t * _ln2_lo)
+		}
+		x3 = hi - lo
+		c = hi - x3 - lo
+	} else {
+		if hx < uint32(0x3c900000) { /* |x| < 2**-54, return x */
+			if hx < uint32(0x00100000) {
+				if uint64(4) == uint64(4) {
+					y = float32(x3)
+				} else {
+					if uint64(4) == uint64(8) {
+						y1 = float64(float32(x3))
+					} else {
+						y2 = float64(float32(x3))
+					}
+				}
+			}
+			return x3
+		} else {
+			k = 0
+		}
+	}
+	/* x is now in primary range */
+	hfx = Tdouble_t(float64(0.5) * x3)
+	hxs = Tdouble_t(x3 * hfx)
+	r1 = float64(1) + float64(hxs*(_Q1+float64(hxs*(_Q2+float64(hxs*(_Q3+float64(hxs*(_Q4+float64(hxs*_Q5)))))))))
+	t = float64(3) - float64(r1*hfx)
+	e = Tdouble_t(hxs * ((r1 - t) / (Float64FromFloat64(6) - float64(x3*t))))
+	if k == 0 { /* c is 0 */
+		return x3 - (float64(x3*e) - hxs)
+	}
+	e = float64(x3*(e-c)) - c
+	e -= hxs
+	/* exp(x) ~ 2^k (Xreduced - e + 1) */
+	if k == -int32(1) {
+		return float64(float64(0.5)*(x3-e)) - float64(0.5)
+	}
+	if k == int32(1) {
+		if x3 < -Float64FromFloat64(0.25) {
+			return float64(-Float64FromFloat64(2) * (e - (x3 + Float64FromFloat64(0.5))))
+		}
+		return float64(1) + float64(float64(2)*(x3-e))
+	}
+	*(*Tuint64_t)(unsafe.Pointer(bp + 8)) = Uint64FromInt32(Int32FromInt32(0x3ff)+k) << int32(52) /* 2^k */
+	twopk = *(*float64)(unsafe.Pointer(bp + 8))
+	if k < 0 || k > int32(56) { /* suffice to return exp(x)-1 */
+		y3 = x3 - e + float64(1)
+		if k == int32(1024) {
+			y3 = Tdouble_t(Tdouble_t(y3*float64(2)) * float64(8.98846567431158e+307))
+		} else {
+			y3 = Tdouble_t(y3 * twopk)
+		}
+		return y3 - float64(1)
+	}
+	*(*Tuint64_t)(unsafe.Pointer(bp + 8)) = Uint64FromInt32(Int32FromInt32(0x3ff)-k) << int32(52) /* 2^-k */
+	if k < int32(20) {
+		y3 = Tdouble_t((x3 - e + (Float64FromInt32(1) - *(*float64)(unsafe.Pointer(bp + 8)))) * twopk)
+	} else {
+		y3 = Tdouble_t((x3 - (e + *(*float64)(unsafe.Pointer(bp + 8))) + Float64FromInt32(1)) * twopk)
+	}
+	return y3
+}
+
+var _ln2_hi1 = float32(0.69313812256)    /* 0x3f317180 */
+var _ln2_lo1 = float32(9.0580006145e-06) /* 0x3717f7d1 */
+var _invln21 = float32(1.4426950216)     /* 0x3fb8aa3b */
+/*
+ * Domain [-0.34568, 0.34568], range ~[-6.694e-10, 6.696e-10]:
+ * |6 / x * (1 + 2 * (1 / (exp(x) - 1) - 1 / x)) - q(x)| < 2**-30.04
+ * Scaled coefficients: Qn_here = 2**n * Qn_for_q (see s_expm1.c):
+ */
+var _Q11 = float32(-Float64FromFloat64(0.033333212137)) /* -0x888868.0p-28 */
+var _Q21 = float32(0.0015807170421)                     /*  0xcf3010.0p-33 */
+
+func Xexpm1f(tls *TLS, x3 float32) (r float32) {
+	if __ccgo_strace {
+		trc("tls=%v x3=%v, (%v:)", tls, x3, origin(2))
+		defer func() { trc("-> %v", r) }()
+	}
+	bp := tls.Alloc(16)
+	defer tls.Free(16)
+	var c, e, hfx, hi, hxs, lo, r1, t, twopk, y3 Tfloat_t
+	var hx Tuint32_t
+	var k, sign int32
+	var y, v1 float32
+	var y1, y2 float64
+	var _ /* u at bp+0 */ struct {
+		Fi [0]Tuint32_t
+		Ff float32
+	}
+	_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ = c, e, hfx, hi, hx, hxs, k, lo, r1, sign, t, twopk, y, y1, y2, y3, v1
+	*(*struct {
+		Fi [0]Tuint32_t
+		Ff float32
+	})(unsafe.Pointer(bp)) = struct {
+		Fi [0]Tuint32_t
+		Ff float32
+	}{}
+	*(*float32)(unsafe.Pointer(bp)) = x3
+	hx = *(*Tuint32_t)(unsafe.Pointer(bp)) & uint32(0x7fffffff)
+	sign = Int32FromUint32(*(*Tuint32_t)(unsafe.Pointer(bp)) >> int32(31))
+	/* filter out huge and non-finite argument */
+	if hx >= uint32(0x4195b844) { /* if |x|>=27*ln2 */
+		if hx > uint32(0x7f800000) { /* NaN */
+			return x3
+		}
+		if sign != 0 {
+			return float32(-Int32FromInt32(1))
+		}
+		if hx > uint32(0x42b17217) { /* x > log(FLT_MAX) */
+			x3 *= Float32FromFloat32(1.7014118346046923e+38)
+			return x3
+		}
+	}
+	/* argument reduction */
+	if hx > uint32(0x3eb17218) { /* if  |x| > 0.5 ln2 */
+		if hx < uint32(0x3F851592) { /* and |x| < 1.5 ln2 */
+			if !(sign != 0) {
+				hi = x3 - _ln2_hi1
+				lo = _ln2_lo1
+				k = int32(1)
+			} else {
+				hi = x3 + _ln2_hi1
+				lo = -_ln2_lo1
+				k = -int32(1)
+			}
+		} else {
+			if sign != 0 {
+				v1 = -Float32FromFloat32(0.5)
+			} else {
+				v1 = Float32FromFloat32(0.5)
+			}
+			k = int32(float32(_invln21*x3) + v1)
+			t = float32(k)
+			hi = x3 - float32(t*_ln2_hi1) /* t*ln2_hi is exact here */
+			lo = Tfloat_t(t * _ln2_lo1)
+		}
+		x3 = hi - lo
+		c = hi - x3 - lo
+	} else {
+		if hx < uint32(0x33000000) { /* when |x|<2**-25, return x */
+			if hx < uint32(0x00800000) {
+				if uint64(4) == uint64(4) {
+					y = float32(x3 * x3)
+				} else {
+					if uint64(4) == uint64(8) {
+						y1 = float64(x3 * x3)
+					} else {
+						y2 = float64(x3 * x3)
+					}
+				}
+			}
+			return x3
+		} else {
+			k = 0
+		}
+	}
+	/* x is now in primary range */
+	hfx = Tfloat_t(Float32FromFloat32(0.5) * x3)
+	hxs = Tfloat_t(x3 * hfx)
+	r1 = Float32FromFloat32(1) + float32(hxs*(_Q11+float32(hxs*_Q21)))
+	t = Float32FromFloat32(3) - float32(r1*hfx)
+	e = Tfloat_t(hxs * ((r1 - t) / (Float32FromFloat32(6) - float32(x3*t))))
+	if k == 0 { /* c is 0 */
+		return x3 - (float32(x3*e) - hxs)
+	}
+	e = float32(x3*(e-c)) - c
+	e -= hxs
+	/* exp(x) ~ 2^k (Xreduced - e + 1) */
+	if k == -int32(1) {
+		return float32(Float32FromFloat32(0.5)*(x3-e)) - Float32FromFloat32(0.5)
+	}
+	if k == int32(1) {
+		if x3 < -Float32FromFloat32(0.25) {
+			return float32(-Float32FromFloat32(2) * (e - (x3 + Float32FromFloat32(0.5))))
+		}
+		return Float32FromFloat32(1) + float32(Float32FromFloat32(2)*(x3-e))
+	}
+	*(*Tuint32_t)(unsafe.Pointer(bp)) = Uint32FromInt32((int32(0x7f) + k) << int32(23)) /* 2^k */
+	twopk = *(*float32)(unsafe.Pointer(bp))
+	if k < 0 || k > int32(56) { /* suffice to return exp(x)-1 */
+		y3 = x3 - e + Float32FromFloat32(1)
+		if k == int32(128) {
+			y3 = Tfloat_t(Tfloat_t(y3*Float32FromFloat32(2)) * Float32FromFloat32(1.7014118346046923e+38))
+		} else {
+			y3 = Tfloat_t(y3 * twopk)
+		}
+		return y3 - Float32FromFloat32(1)
+	}
+	*(*Tuint32_t)(unsafe.Pointer(bp)) = Uint32FromInt32((int32(0x7f) - k) << int32(23)) /* 2^-k */
+	if k < int32(23) {
+		y3 = Tfloat_t((x3 - e + (Float32FromInt32(1) - *(*float32)(unsafe.Pointer(bp)))) * twopk)
+	} else {
+		y3 = Tfloat_t((x3 - (e + *(*float32)(unsafe.Pointer(bp))) + Float32FromInt32(1)) * twopk)
+	}
+	return y3
+}
+
+func Xexpm1l(tls *TLS, x float64) (r float64) {
+	if __ccgo_strace {
+		trc("tls=%v x=%v, (%v:)", tls, x, origin(2))
+		defer func() { trc("-> %v", r) }()
+	}
+	return Xexpm1(tls, x)
+}
+
+type Tdouble_t = float64
+type Tuint32_t = uint32
+type Tuint64_t = uint64
+
+var _o_threshold = float64(709.782712893384)  /* 0x40862E42, 0xFEFA39EF */
+var _ln2_hi = float64(0.6931471803691238)     /* 0x3fe62e42, 0xfee00000 */
+var _ln2_lo = float64(1.9082149292705877e-10) /* 0x3dea39ef, 0x35793c76 */
+var _invln2 = float64(1.4426950408889634)     /* 0x3ff71547, 0x652b82fe */
+/* Scaled Q's: Qn_here = 2**n * Qn_above, for R(2*z) where z = hxs = x*x/2: */
+var _Q1 = -Float64FromFloat64(0.03333333333333313)    /* BFA11111 111110F4 */
+var _Q2 = float64(0.0015873015872548146)              /* 3F5A01A0 19FE5585 */
+var _Q3 = -Float64FromFloat64(7.93650757867488e-05)   /* BF14CE19 9EAADBB7 */
+var _Q4 = float64(4.008217827329362e-06)              /* 3ED0CFCA 86E65239 */
+var _Q5 = -Float64FromFloat64(2.0109921818362437e-07) /* BE8AFDB7 6E09C32D */
+
+var _ln2_hi2 = float64(0.6931471803691238)     /* 3fe62e42 fee00000 */
+var _ln2_lo2 = float64(1.9082149292705877e-10) /* 3dea39ef 35793c76 */
+var _Lg12 = float64(0.6666666666666735)        /* 3FE55555 55555593 */
+var _Lg22 = float64(0.3999999999940942)        /* 3FD99999 9997FA04 */
+var _Lg32 = float64(0.2857142874366239)        /* 3FD24924 94229359 */
+var _Lg42 = float64(0.22222198432149784)       /* 3FCC71C5 1D8E78AF */
+var _Lg51 = float64(0.1818357216161805)        /* 3FC74664 96CB03DE */
+var _Lg61 = float64(0.15313837699209373)       /* 3FC39A09 D078C69F */
+var _Lg71 = float64(0.14798198605116586)       /* 3FC2F112 DF3E5244 */
+
+func Xlog1p(tls *TLS, x3 float64) (r float64) {
+	if __ccgo_strace {
+		trc("tls=%v x3=%v, (%v:)", tls, x3, origin(2))
+		defer func() { trc("-> %v", r) }()
+	}
+	bp := tls.Alloc(16)
+	defer tls.Free(16)
+	var R, c, dk, f, hfsq, s, t1, t2, w, z Tdouble_t
+	var hu, hx Tuint32_t
+	var k int32
+	var y float32
+	var y1, y2, v1 float64
+	var _ /* u at bp+0 */ struct {
+		Fi [0]Tuint64_t
+		Ff float64
+	}
+	_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ = R, c, dk, f, hfsq, hu, hx, k, s, t1, t2, w, y, y1, y2, z, v1
+	*(*struct {
+		Fi [0]Tuint64_t
+		Ff float64
+	})(unsafe.Pointer(bp)) = struct {
+		Fi [0]Tuint64_t
+		Ff float64
+	}{}
+	*(*float64)(unsafe.Pointer(bp)) = x3
+	hx = uint32(*(*Tuint64_t)(unsafe.Pointer(bp)) >> int32(32))
+	k = int32(1)
+	if hx < uint32(0x3fda827a) || hx>>int32(31) != 0 { /* 1+x < sqrt(2)+ */
+		if hx >= uint32(0xbff00000) { /* x <= -1.0 */
+			if x3 == float64(-Int32FromInt32(1)) {
+				return x3 / float64(0)
+			} /* log1p(-1) = -inf */
+			return (x3 - x3) / float64(0) /* log1p(x<-1) = NaN */
+		}
+		if hx<<int32(1) < Uint32FromInt32(Int32FromInt32(0x3ca00000)<<Int32FromInt32(1)) { /* |x| < 2**-53 */
+			/* underflow if subnormal */
+			if hx&uint32(0x7ff00000) == uint32(0) {
+				if uint64(4) == uint64(4) {
+					y = float32(x3)
+				} else {
+					if uint64(4) == uint64(8) {
+						y1 = float64(float32(x3))
+					} else {
+						y2 = float64(float32(x3))
+					}
+				}
+			}
+			return x3
+		}
+		if hx <= uint32(0xbfd2bec4) { /* sqrt(2)/2- <= 1+x < sqrt(2)+ */
+			k = 0
+			c = Float64FromInt32(0)
+			f = x3
+		}
+	} else {
+		if hx >= uint32(0x7ff00000) {
+			return x3
+		}
+	}
+	if k != 0 {
+		*(*float64)(unsafe.Pointer(bp)) = Float64FromInt32(1) + x3
+		hu = uint32(*(*Tuint64_t)(unsafe.Pointer(bp)) >> int32(32))
+		hu += Uint32FromInt32(Int32FromInt32(0x3ff00000) - Int32FromInt32(0x3fe6a09e))
+		k = Int32FromUint32(hu>>Int32FromInt32(20)) - int32(0x3ff)
+		/* correction term ~ log(1+x)-log(u), avoid underflow in c/u */
+		if k < int32(54) {
+			if k >= int32(2) {
+				v1 = Float64FromInt32(1) - (*(*float64)(unsafe.Pointer(bp)) - x3)
+			} else {
+				v1 = x3 - (*(*float64)(unsafe.Pointer(bp)) - Float64FromInt32(1))
+			}
+			c = v1
+			c /= *(*float64)(unsafe.Pointer(bp))
+		} else {
+			c = Float64FromInt32(0)
+		}
+		/* reduce u into [sqrt(2)/2, sqrt(2)] */
+		hu = hu&uint32(0x000fffff) + uint32(0x3fe6a09e)
+		*(*Tuint64_t)(unsafe.Pointer(bp)) = uint64(hu)<<int32(32) | *(*Tuint64_t)(unsafe.Pointer(bp))&uint64(0xffffffff)
+		f = *(*float64)(unsafe.Pointer(bp)) - Float64FromInt32(1)
+	}
+	hfsq = Tdouble_t(float64(float64(0.5)*f) * f)
+	s = f / (Float64FromFloat64(2) + f)
+	z = Tdouble_t(s * s)
+	w = Tdouble_t(z * z)
+	t1 = Tdouble_t(w * (_Lg22 + float64(w*(_Lg42+float64(w*_Lg61)))))
+	t2 = Tdouble_t(z * (_Lg12 + float64(w*(_Lg32+float64(w*(_Lg51+float64(w*_Lg71)))))))
+	R = t2 + t1
+	dk = float64(k)
+	return Tdouble_t(s*(hfsq+R)) + (Tdouble_t(dk*_ln2_lo2) + c) - hfsq + f + Tdouble_t(dk*_ln2_hi2)
+}
+
+var _ln2_hi3 = float32(0.69313812256)    /* 0x3f317180 */
+var _ln2_lo3 = float32(9.0580006145e-06) /* 0x3717f7d1 */
+/* |(log(1+s)-log(1-s))/s - Lg(s)| < 2**-34.24 (~[-4.95e-11, 4.97e-11]). */
+var _Lg13 = float32(0.6666666269302368)  /* 0.66666662693 */
+var _Lg23 = float32(0.40000972151756287) /* 0.40000972152 */
+var _Lg33 = float32(0.2849878668785095)  /* 0.28498786688 */
+var _Lg43 = float32(0.24279078841209412) /* 0.24279078841 */
+
+func Xlog1pf(tls *TLS, x3 float32) (r float32) {
+	if __ccgo_strace {
+		trc("tls=%v x3=%v, (%v:)", tls, x3, origin(2))
+		defer func() { trc("-> %v", r) }()
+	}
+	bp := tls.Alloc(16)
+	defer tls.Free(16)
+	var R, c, dk, f, hfsq, s, t1, t2, w, z Tfloat_t
+	var iu, ix Tuint32_t
+	var k int32
+	var y, v1 float32
+	var y1, y2 float64
+	var _ /* u at bp+0 */ struct {
+		Fi [0]Tuint32_t
+		Ff float32
+	}
+	_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ = R, c, dk, f, hfsq, iu, ix, k, s, t1, t2, w, y, y1, y2, z, v1
+	*(*struct {
+		Fi [0]Tuint32_t
+		Ff float32
+	})(unsafe.Pointer(bp)) = struct {
+		Fi [0]Tuint32_t
+		Ff float32
+	}{}
+	*(*float32)(unsafe.Pointer(bp)) = x3
+	ix = *(*Tuint32_t)(unsafe.Pointer(bp))
+	k = int32(1)
+	if ix < uint32(0x3ed413d0) || ix>>int32(31) != 0 { /* 1+x < sqrt(2)+  */
+		if ix >= uint32(0xbf800000) { /* x <= -1.0 */
+			if x3 == float32(-Int32FromInt32(1)) {
+				return x3 / Float32FromFloat32(0)
+			} /* log1p(-1)=+inf */
+			return (x3 - x3) / Float32FromFloat32(0) /* log1p(x<-1)=NaN */
+		}
+		if ix<<int32(1) < Uint32FromInt32(Int32FromInt32(0x33800000)<<Int32FromInt32(1)) { /* |x| < 2**-24 */
+			/* underflow if subnormal */
+			if ix&uint32(0x7f800000) == uint32(0) {
+				if uint64(4) == uint64(4) {
+					y = float32(x3 * x3)
+				} else {
+					if uint64(4) == uint64(8) {
+						y1 = float64(x3 * x3)
+					} else {
+						y2 = float64(x3 * x3)
+					}
+				}
+			}
+			return x3
+		}
+		if ix <= uint32(0xbe95f619) { /* sqrt(2)/2- <= 1+x < sqrt(2)+ */
+			k = 0
+			c = Float32FromInt32(0)
+			f = x3
+		}
+	} else {
+		if ix >= uint32(0x7f800000) {
+			return x3
+		}
+	}
+	if k != 0 {
+		*(*float32)(unsafe.Pointer(bp)) = Float32FromInt32(1) + x3
+		iu = *(*Tuint32_t)(unsafe.Pointer(bp))
+		iu += Uint32FromInt32(Int32FromInt32(0x3f800000) - Int32FromInt32(0x3f3504f3))
+		k = Int32FromUint32(iu>>Int32FromInt32(23)) - int32(0x7f)
+		/* correction term ~ log(1+x)-log(u), avoid underflow in c/u */
+		if k < int32(25) {
+			if k >= int32(2) {
+				v1 = Float32FromInt32(1) - (*(*float32)(unsafe.Pointer(bp)) - x3)
+			} else {
+				v1 = x3 - (*(*float32)(unsafe.Pointer(bp)) - Float32FromInt32(1))
+			}
+			c = v1
+			c /= *(*float32)(unsafe.Pointer(bp))
+		} else {
+			c = Float32FromInt32(0)
+		}
+		/* reduce u into [sqrt(2)/2, sqrt(2)] */
+		iu = iu&uint32(0x007fffff) + uint32(0x3f3504f3)
+		*(*Tuint32_t)(unsafe.Pointer(bp)) = iu
+		f = *(*float32)(unsafe.Pointer(bp)) - Float32FromInt32(1)
+	}
+	s = f / (Float32FromFloat32(2) + f)
+	z = Tfloat_t(s * s)
+	w = Tfloat_t(z * z)
+	t1 = Tfloat_t(w * (_Lg23 + float32(w*_Lg43)))
+	t2 = Tfloat_t(z * (_Lg13 + float32(w*_Lg33)))
+	R = t2 + t1
+	hfsq = Tfloat_t(float32(Float32FromFloat32(0.5)*f) * f)
+	dk = float32(k)
+	return Tfloat_t(s*(hfsq+R)) + (Tfloat_t(dk*_ln2_lo3) + c) - hfsq + f + Tfloat_t(dk*_ln2_hi3)
+}
+
+func Xlog1pl(tls *TLS, x float64) (r float64) {
+	if __ccgo_strace {
+		trc("tls=%v x=%v, (%v:)", tls, x, origin(2))
+		defer func() { trc("-> %v", r) }()
+	}
+	return Xlog1p(tls, x)
+}
+
+type Tfloat_t = float32
+
+var _B1 = uint32(715094163) /* B1 = (1023-1023/3-0.03306235651)*2**20 */
+var _B2 = uint32(696219795) /* B2 = (1023-1023/3-54/3-0.03306235651)*2**20 */
+
+// C documentation
+//
+//	/* |1/cbrt(x) - p(x)| < 2**-23.5 (~[-7.93e-8, 7.929e-8]). */
+
+var _P0 = float64(1.87595182427177)               /* 0x3ffe03e6, 0x0f61e692 */
+var _P1 = -Float64FromFloat64(1.8849797954337717) /* 0xbffe28e0, 0x92f02420 */
+var _P2 = float64(1.6214297201053545)             /* 0x3ff9f160, 0x4a49d6c2 */
+var _P3 = -Float64FromFloat64(0.758397934778766)  /* 0xbfe844cb, 0xbee751d9 */
+var _P4 = float64(0.14599619288661245)            /* 0x3fc2b000, 0xd4e4edd7 */
+
+func Xcbrt(tls *TLS, x float64) (r1 float64) {
+	if __ccgo_strace {
+		trc("tls=%v x=%v, (%v:)", tls, x, origin(2))
+		defer func() { trc("-> %v", r1) }()
+	}
+	bp := tls.Alloc(16)
+	defer tls.Free(16)
+	var hx Tuint32_t
+	var r, s, t, w Tdouble_t
+	var p1 uintptr
+	var _ /* u at bp+0 */ struct {
+		Fi [0]Tuint64_t
+		Ff float64
+	}
+	_, _, _, _, _, _ = hx, r, s, t, w, p1
+	*(*struct {
+		Fi [0]Tuint64_t
+		Ff float64
+	})(unsafe.Pointer(bp)) = struct {
+		Fi [0]Tuint64_t
+		Ff float64
+	}{}
+	*(*float64)(unsafe.Pointer(bp)) = x
+	hx = uint32(*(*Tuint64_t)(unsafe.Pointer(bp)) >> int32(32) & uint64(0x7fffffff))
+	if hx >= uint32(0x7ff00000) { /* cbrt(NaN,INF) is itself */
+		return x + x
+	}
+	/*
+	 * Rough cbrt to 5 bits:
+	 *    cbrt(2**e*(1+m) ~= 2**(e/3)*(1+(e%3+m)/3)
+	 * where e is integral and >= 0, m is real and in [0, 1), and "/" and
+	 * "%" are integer division and modulus with rounding towards minus
+	 * infinity.  The RHS is always >= the LHS and has a maximum relative
+	 * error of about 1 in 16.  Adding a bias of -0.03306235651 to the
+	 * (e%3+m)/3 term reduces the error to about 1 in 32. With the IEEE
+	 * floating point representation, for finite positive normal values,
+	 * ordinary integer divison of the value in bits magically gives
+	 * almost exactly the RHS of the above provided we first subtract the
+	 * exponent bias (1023 for doubles) and later add it back.  We do the
+	 * subtraction virtually to keep e >= 0 so that ordinary integer
+	 * division rounds towards minus infinity; this is also efficient.
+	 */
+	if hx < uint32(0x00100000) { /* zero or subnormal? */
+		*(*float64)(unsafe.Pointer(bp)) = float64(x * float64(1.8014398509481984e+16))
+		hx = uint32(*(*Tuint64_t)(unsafe.Pointer(bp)) >> int32(32) & uint64(0x7fffffff))
+		if hx == uint32(0) {
+			return x
+		} /* cbrt(0) is itself */
+		hx = hx/uint32(3) + _B2
+	} else {
+		hx = hx/uint32(3) + _B1
+	}
+	p1 = bp
+	*(*Tuint64_t)(unsafe.Pointer(p1)) = Tuint64_t(*(*Tuint64_t)(unsafe.Pointer(p1)) & (Uint64FromUint64(1) << Int32FromInt32(63)))
+	*(*Tuint64_t)(unsafe.Pointer(bp)) |= uint64(hx) << int32(32)
+	t = *(*float64)(unsafe.Pointer(bp))
+	/*
+	 * New cbrt to 23 bits:
+	 *    cbrt(x) = t*cbrt(x/t**3) ~= t*P(t**3/x)
+	 * where P(r) is a polynomial of degree 4 that approximates 1/cbrt(r)
+	 * to within 2**-23.5 when |r - 1| < 1/10.  The rough approximation
+	 * has produced t such than |t/cbrt(x) - 1| ~< 1/32, and cubing this
+	 * gives us bounds for r = t**3/x.
+	 *
+	 * Try to optimize for parallel evaluation as in __tanf.c.
+	 */
+	r = Tdouble_t(Tdouble_t(t*t) * (t / x))
+	t = Tdouble_t(t * (_P0 + float64(r*(_P1+float64(r*_P2))) + float64(Tdouble_t(Tdouble_t(r*r)*r)*(_P3+float64(r*_P4)))))
+	/*
+	 * Round t away from zero to 23 bits (sloppily except for ensuring that
+	 * the result is larger in magnitude than cbrt(x) but not much more than
+	 * 2 23-bit ulps larger).  With rounding towards zero, the error bound
+	 * would be ~5/6 instead of ~4/6.  With a maximum error of 2 23-bit ulps
+	 * in the rounded t, the infinite-precision error in the Newton
+	 * approximation barely affects third digit in the final error
+	 * 0.667; the error in the rounded t can be up to about 3 23-bit ulps
+	 * before the final error is larger than 0.667 ulps.
+	 */
+	*(*float64)(unsafe.Pointer(bp)) = t
+	*(*Tuint64_t)(unsafe.Pointer(bp)) = uint64(*(*Tuint64_t)(unsafe.Pointer(bp))+Uint64FromUint32(0x80000000)) & uint64(0xffffffffc0000000)
+	t = *(*float64)(unsafe.Pointer(bp))
+	/* one step Newton iteration to 53 bits with error < 0.667 ulps */
+	s = Tdouble_t(t * t)   /* t*t is exact */
+	r = x / s              /* error <= 0.5 ulps; |r| < |t| */
+	w = t + t              /* t+t is exact */
+	r = (r - t) / (w + r)  /* r-t is exact; w+r ~= 3*t */
+	t = t + Tdouble_t(t*r) /* error <= 0.5 + 0.5/3 + epsilon */
+	return t
+}
+
+var _B11 = uint32(709958130) /* B1 = (127-127.0/3-0.03306235651)*2**23 */
+var _B21 = uint32(642849266) /* B2 = (127-127.0/3-24/3-0.03306235651)*2**23 */
+
+func Xcbrtf(tls *TLS, x float32) (r1 float32) {
+	if __ccgo_strace {
+		trc("tls=%v x=%v, (%v:)", tls, x, origin(2))
+		defer func() { trc("-> %v", r1) }()
+	}
+	bp := tls.Alloc(16)
+	defer tls.Free(16)
+	var T, r Tdouble_t
+	var hx Tuint32_t
+	var _ /* u at bp+0 */ struct {
+		Fi [0]Tuint32_t
+		Ff float32
+	}
+	_, _, _ = T, hx, r
+	*(*struct {
+		Fi [0]Tuint32_t
+		Ff float32
+	})(unsafe.Pointer(bp)) = struct {
+		Fi [0]Tuint32_t
+		Ff float32
+	}{}
+	*(*float32)(unsafe.Pointer(bp)) = x
+	hx = *(*Tuint32_t)(unsafe.Pointer(bp)) & uint32(0x7fffffff)
+	if hx >= uint32(0x7f800000) { /* cbrt(NaN,INF) is itself */
+		return x + x
+	}
+	/* rough cbrt to 5 bits */
+	if hx < uint32(0x00800000) { /* zero or subnormal? */
+		if hx == uint32(0) {
+			return x
+		} /* cbrt(+-0) is itself */
+		*(*float32)(unsafe.Pointer(bp)) = float32(x * Float32FromFloat32(1.6777216e+07))
+		hx = *(*Tuint32_t)(unsafe.Pointer(bp)) & uint32(0x7fffffff)
+		hx = hx/uint32(3) + _B21
+	} else {
+		hx = hx/uint32(3) + _B11
+	}
+	*(*Tuint32_t)(unsafe.Pointer(bp)) &= uint32(0x80000000)
+	*(*Tuint32_t)(unsafe.Pointer(bp)) |= hx
+	/*
+	 * First step Newton iteration (solving t*t-x/t == 0) to 16 bits.  In
+	 * double precision so that its terms can be arranged for efficiency
+	 * without causing overflow or underflow.
+	 */
+	T = float64(*(*float32)(unsafe.Pointer(bp)))
+	r = Tdouble_t(Tdouble_t(T*T) * T)
+	T = Tdouble_t(T*(float64(x)+float64(x)+r)) / (float64(x) + r + r)
+	/*
+	 * Second step Newton iteration to 47 bits.  In double precision for
+	 * efficiency and accuracy.
+	 */
+	r = Tdouble_t(Tdouble_t(T*T) * T)
+	T = Tdouble_t(T*(float64(x)+float64(x)+r)) / (float64(x) + r + r)
+	/* rounding to 24 bits is perfect in round-to-nearest mode */
+	return float32(T)
+}
+
+func Xcbrtl(tls *TLS, x float64) (r float64) {
+	if __ccgo_strace {
+		trc("tls=%v x=%v, (%v:)", tls, x, origin(2))
+		defer func() { trc("-> %v", r) }()
+	}
+	return Xcbrt(tls, x)
+}
+
+// putenvNarrow stores the "name=value" string kv in the environment getenv
+// reads, replacing an existing entry of the same name.
+func putenvNarrow(t *TLS, kv string) {
+	x := strings.IndexByte(kv, '=')
+	if x <= 0 {
+		return
+	}
+
+	p := Environ()
+	n := 0
+	for ; ; n++ {
+		q := *(*uintptr)(unsafe.Pointer(p + uintptr(n)*uintptrSize))
+		if q == 0 {
+			break
+		}
+
+		s := GoString(q)
+		if len(s) > x && s[x] == '=' && s[:x] == kv[:x] {
+			ns := Xcalloc(t, 1, types.Size_t(len(kv)+1))
+			copy(unsafe.Slice((*byte)(unsafe.Pointer(ns)), len(kv)), kv)
+			Xfree(t, q)
+			*(*uintptr)(unsafe.Pointer(p + uintptr(n)*uintptrSize)) = ns
+			return
+		}
+	}
+
+	// Append: n entries plus the terminator become n+2 slots.
+	np := Xrealloc(t, p, types.Size_t((n+2)*int(uintptrSize)))
+	if np == 0 {
+		panic("OOM")
+	}
+
+	ns := Xcalloc(t, 1, types.Size_t(len(kv)+1))
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(ns)), len(kv)), kv)
+	*(*uintptr)(unsafe.Pointer(np + uintptr(n)*uintptrSize)) = ns
+	*(*uintptr)(unsafe.Pointer(np + uintptr(n+1)*uintptrSize)) = 0
+	Xenviron = np
 }
