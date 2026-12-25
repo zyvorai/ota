@@ -1,12 +1,12 @@
 # QEMU RAUC lab image evidence
 
-Built on `80.79.5.173` via `scripts/hil/build-qemu-rauc-lab.sh`.
+Built on `203.0.113.20` via `scripts/hil/build-qemu-rauc-lab.sh`.
 
 | Artifact | Location on lab |
 |---|---|
-| Disk (4G) | `/home/sus/zyvor-qemu-lab/disk.img` |
-| Signed bundle | `/home/sus/zyvor-qemu-lab/bundle.raucb` |
-| Keys | `/home/sus/zyvor-qemu-lab/keys/` |
+| Disk (4G) | `/home/user/zyvor-qemu-lab/disk.img` |
+| Signed bundle | `/home/user/zyvor-qemu-lab/bundle.raucb` |
+| Keys | `/home/user/zyvor-qemu-lab/keys/` |
 
 **Compatible:** `zyvor-ota-qemu-lab` — generic lab image, **not** Minewing GW1 r1 BSP.
 
@@ -23,7 +23,7 @@ Built on `80.79.5.173` via `scripts/hil/build-qemu-rauc-lab.sh`.
 
 ## Disk copy checked 2026-09-21
 
-The same generic image is at `/home/sus/zyvor-qemu-lab/disk.img` on `80.79.5.173` and at `$HOME/zyvor-qemu-lab/disk.img` on the operator machine. It is not in git and not a GitHub release asset.
+The same generic image is at `/home/user/zyvor-qemu-lab/disk.img` on `203.0.113.20` and at `$HOME/zyvor-qemu-lab/disk.img` on the operator machine. It is not in git and not a GitHub release asset.
 
 | File | SHA-256 |
 |---|---|

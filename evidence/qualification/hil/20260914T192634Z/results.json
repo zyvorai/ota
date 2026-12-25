@@ -30,32 +30,32 @@
     {
       "id": "valid_bundle_commit",
       "status": "pass",
-      "detail": "attached /home/sus/zyvor-qemu-lab/hil-run/logs/commit.log"
+      "detail": "attached /home/user/zyvor-qemu-lab/hil-run/logs/commit.log"
     },
     {
       "id": "bad_signature_reject",
       "status": "pass",
-      "detail": "attached /home/sus/zyvor-qemu-lab/hil-run/logs/badsig.log"
+      "detail": "attached /home/user/zyvor-qemu-lab/hil-run/logs/badsig.log"
     },
     {
       "id": "power_loss_during_write",
       "status": "pass",
-      "detail": "attached /home/sus/zyvor-qemu-lab/hil-run/logs/ploss-write.log"
+      "detail": "attached /home/user/zyvor-qemu-lab/hil-run/logs/ploss-write.log"
     },
     {
       "id": "power_loss_boot_selection",
       "status": "pass",
-      "detail": "attached /home/sus/zyvor-qemu-lab/hil-run/logs/ploss-boot.log"
+      "detail": "attached /home/user/zyvor-qemu-lab/hil-run/logs/ploss-boot.log"
     },
     {
       "id": "needs_recovery_crash",
       "status": "pass",
-      "detail": "attached /home/sus/zyvor-qemu-lab/hil-run/logs/needs-recovery.log"
+      "detail": "attached /home/user/zyvor-qemu-lab/hil-run/logs/needs-recovery.log"
     },
     {
       "id": "three_healthy_reboots",
       "status": "pass",
-      "detail": "attached /home/sus/zyvor-qemu-lab/hil-run/logs/reboots.log"
+      "detail": "attached /home/user/zyvor-qemu-lab/hil-run/logs/reboots.log"
     },
     {
       "id": "bundle_present",

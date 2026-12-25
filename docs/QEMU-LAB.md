@@ -11,7 +11,7 @@ The disk image is large and depends on the host's debootstrap or image inputs, s
 
 | Copy | Path |
 |---|---|
-| Lab host `80.79.5.173` | `/home/sus/zyvor-qemu-lab/disk.img` |
+| Lab host `203.0.113.20` | `/home/user/zyvor-qemu-lab/disk.img` |
 | Operator machine | `$HOME/zyvor-qemu-lab/disk.img` |
 
 Checked 2026-09-21. `disk.img` is 4 GiB (`7b8ce8ecbce8b43fce12b2571dfe79644115955ebea4fb5c54ccb0f09be31ed6`). `bundle.raucb` is `fd4317d1099a40ec51db9d8985ccb1e03f30d6270d564bb5b2c90565276d6e5a`. The bundle hash matches the 2026-09-14 evidence file. The disk hash is the image after that lab run, so it does not match the older line in `evidence/qualification/qemu-lab/SHA256SUMS`. On the lab host, `QUALIFY_QEMU_IMAGE` pointing at that disk passed the presence check in `scripts/ci/rauc-qemu-smoke.sh`. That check does not boot the guest and does not sign Minewing.

@@ -12,7 +12,7 @@ Minewing board qualification. Simulator OTA never flashes disks or calls
 
 ## Topology (updated 14–15 September 2026)
 
-Host `80.79.5.173` (`NLDW4-4-16-36`, Ubuntu 24.04, user `sus`). Existing
+Host `203.0.113.20` (`lab-host`, Ubuntu 24.04, user `user`). Existing
 services already occupied `:8080` (Kryton), `:18080` (Yard), `:8081`
 (kairon-node), so lab ports were chosen to avoid collisions.
 
@@ -41,14 +41,14 @@ services already occupied `:8080` (Kryton), `:18080` (Yard), `:8081`
 
 | Product | Unit | Listen | Lab posture (signed where noted) |
 |---|---|---|---|
-| Zyvor Fleet | `zyvor-fleet.service` | `https://80.79.5.173:18090/` | Non-demo ExecStart; TLS; ops + abbreviated WAN signed (Fleet `ops-checklist.md`) |
+| Zyvor Fleet | `zyvor-fleet.service` | `https://203.0.113.20:18090/` | Non-demo ExecStart; TLS; ops + abbreviated WAN signed (Fleet `ops-checklist.md`) |
 | Fleet site agent | `zyvor-fleet-agent.service` | outbound to Fleet | Merged Device Agent inventory into site metadata |
-| Nodra control plane | `nodra-server.service` | `https://80.79.5.173:18447/` | Direct TLS (`NODRA_TLS_*`); ops + abbreviated WAN/disk signed |
+| Nodra control plane | `nodra-server.service` | `https://203.0.113.20:18447/` | Direct TLS (`NODRA_TLS_*`); ops + abbreviated WAN/disk signed |
 | Nodra edge | `nodrad.service` | MQTT `127.0.0.1:1883`, HTTP `127.0.0.1:9091` | Enrollment + MQTT ingress |
 | Device Agent | `zyvor-device-agent.service` | `127.0.0.1:9188` | **Lab-surrogate only** — `minewing_claimable=false`; not silicon HIL |
 | OTA demo | `zyvor-otad-demo.service` | `/run/zyvor-ota-demo/agent.sock` | Signed Fleet assignment → committed (simulator) |
 | OTA artifacts | `zyvor-ota-demo-artifacts.service` | `127.0.0.1:58897` | Loopback bundle HTTP |
-| relay-edge | `relay-edge.service` | `https://80.79.5.173:18086/ui/` | `auth_required=true`; ops checklist signed |
+| relay-edge | `relay-edge.service` | `https://203.0.113.20:18086/ui/` | `auth_required=true`; ops checklist signed |
 
 Login (lab credentials — rotate before any shared use):
 
@@ -58,25 +58,25 @@ Login (lab credentials — rotate before any shared use):
 
 ## Deploy each product
 
-From each repository, as `sus` with SSH keys and passwordless sudo:
+From each repository, as `user` with SSH keys and passwordless sudo:
 
 ```sh
 # Fleet (avoid :8080 if something else already owns it)
-./scripts/deploy-remote.sh 80.79.5.173 sus --key --port 18090
+./scripts/deploy-remote.sh 203.0.113.20 user --key --port 18090
 # Then ensure non-demo: ZYVOR_FLEET_DEMO=0 and no --demo on ExecStart
 
 # Nodra (enable NODRA_TLS_CERT / NODRA_TLS_KEY for HTTPS)
-./scripts/deploy-remote.sh 80.79.5.173 sus --port 18447
+./scripts/deploy-remote.sh 203.0.113.20 user --port 18447
 
 # relay-edge with auth required
 EDGE_API_TOKEN=… EDGE_REQUIRE_AUTH=1 RELAY_EDGE_DIRECT=1 EDGE_PORT=18086 \
-  ./scripts/deploy-remote.sh 80.79.5.173 sus
+  ./scripts/deploy-remote.sh 203.0.113.20 user
 
 # OTA simulator smoke-deploy
-./scripts/deploy-remote.sh 80.79.5.173 sus --key
+./scripts/deploy-remote.sh 203.0.113.20 user --key
 
 # Device Agent (loopback / lab-surrogate — not Minewing claim)
-./scripts/deploy-remote.sh sus@80.79.5.173 --no-ui
+./scripts/deploy-remote.sh user@203.0.113.20 --no-ui
 ```
 
 OTA smoke-deploy is documented in [`deploy/README.md`](https://github.com/zyvorai/ota/blob/main/deploy/README.md).
@@ -114,7 +114,7 @@ then confirm `nodra_connected=true`. Treat Device Agent on this host as
 **lab-surrogate** evidence only ([device-agent HIL.md](https://github.com/zyvorai/device-agent/blob/main/docs/HIL.md)).
 
 Helper: [`scripts/lab-wire-remote.sh`](https://github.com/zyvorai/ota/blob/main/scripts/lab-wire-remote.sh)
-(run **on** the lab machine as `sus`). Bring-up sketch, not a production installer.
+(run **on** the lab machine as `user`). Bring-up sketch, not a production installer.
 
 ## End-to-end result recorded on this host
 

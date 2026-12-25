@@ -1,4 +1,4 @@
-rauc-Message: 19:18:14.209: Reading bundle: /home/sus/zyvor-qemu-lab/bundle.raucb
+rauc-Message: 19:18:14.209: Reading bundle: /home/user/zyvor-qemu-lab/bundle.raucb
 rauc-Message: 19:18:14.212: Verifying bundle signature... 
 rauc-Message: 19:18:14.217: Verified detached signature by 'CN = zyvor-ota-lab-devel'
 Compatible: 	'zyvor-ota-qemu-lab'

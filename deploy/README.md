@@ -106,7 +106,7 @@ other service on a shared host untouched.
 
 ## Lab host (recorded)
 
-A shared evaluation host at `80.79.5.173` already ran Kryton on `:8080` and
+A shared evaluation host at `203.0.113.20` already ran Kryton on `:8080` and
 other services on nearby ports. Deploy with the usual script, then wire
 Fleet HTTPS + Device Agent + Nodra as documented in
 [`docs/LAB.md`](../docs/LAB.md). Helper:
