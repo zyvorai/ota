@@ -1,9 +1,6 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/social/ota-banner-dark.png">
-  <img src="docs/social/ota-banner-light.png" width="840" alt="Zyvor OTA: signed device updates that roll back. RAUC A/B updates for Linux edge devices.">
-</picture>
+<img src="docs/assets/hero.svg" width="100%" alt="Zyvor OTA: signed device updates that roll back. RAUC A/B updates for Linux edge devices.">
 
 [![CI](https://github.com/zyvorai/ota/actions/workflows/ci.yml/badge.svg)](https://github.com/zyvorai/ota/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/zyvorai/ota?label=release&color=0071e3)](https://github.com/zyvorai/ota/releases)
