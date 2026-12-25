@@ -10,6 +10,8 @@
 
 </div>
 
+<p align="center"><b>Ship a device update you can take back.</b></p>
+
 ![Fleet assigns a signed release; the agent verifies it, installs to the inactive A/B slot, reboots, checks health, then commits or rolls back.](docs/assets/readme/ota-lifecycle.svg)
 
 Fleet decides **which devices and when**. OTA verifies and installs a device OS release. RAUC writes the inactive slot and integrates with the board bootloader.
@@ -31,14 +33,54 @@ The demo generates temporary signing keys, starts a local artifact server and th
 
 ## What you get
 
-| Feature | What it does |
-|---|---|
-| **Signed releases** | Ed25519-signed envelopes, pinned device keys, expiry, a monotonic sequence and replay rejection. |
-| **A/B install with rollback** | Install to the inactive RAUC slot, run a health window, then mark good or roll back. |
-| **Crash-safe journal** | SQLite journal and event outbox, with a recovery interlock for ambiguous outcomes. |
-| **Constrained sites** | Resumable downloads, download windows, bandwidth caps, offline campaign media and a site relay. |
-| **Outbound only** | A Fleet contract over TLS or mTLS by polling; no inbound cloud port. |
-| **Operator CLI and metrics** | `otactl`, Prometheus metrics, optional OpenTelemetry spans and an append-only release log. |
+<table>
+<tr>
+<td width="33%" valign="top">
+
+**Signed releases**
+
+Ed25519-signed envelopes, pinned device keys, expiry, a monotonic sequence and replay rejection.
+
+</td>
+<td width="33%" valign="top">
+
+**A/B install with rollback**
+
+Install to the inactive RAUC slot, run a health window, then mark good or roll back.
+
+</td>
+<td width="33%" valign="top">
+
+**Crash-safe journal**
+
+SQLite journal and event outbox, with a recovery interlock for ambiguous outcomes.
+
+</td>
+</tr>
+<tr>
+<td width="33%" valign="top">
+
+**Constrained sites**
+
+Resumable downloads, download windows, bandwidth caps, offline campaign media and a site relay.
+
+</td>
+<td width="33%" valign="top">
+
+**Outbound only**
+
+A Fleet contract over TLS or mTLS by polling; no inbound cloud port.
+
+</td>
+<td width="33%" valign="top">
+
+**Operator CLI and metrics**
+
+`otactl`, Prometheus metrics, optional OpenTelemetry spans and an append-only release log.
+
+</td>
+</tr>
+</table>
 
 SWUpdate `.swu`, MCU firmware, bootloader updates and a TPM driver are not implemented. Full [support matrix](docs/OVERVIEW.md#scope-and-support-matrix).
 
