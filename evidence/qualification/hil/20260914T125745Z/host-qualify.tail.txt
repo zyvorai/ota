@@ -15,5 +15,5 @@ python3 scripts/qualify-matrix.py
 [SKIP] physical_board_watchdog_bad_kernel — run scripts/hil/run-rauc-powerloss-hil.sh + sign — docs/HIL.md
 [SKIP] physical_packaging_dbus_polkit — run scripts/hil/run-rauc-powerloss-hil.sh + sign — docs/HIL.md
 
-wrote /Users/ssahani/tt/tt/zyvor-ota/evidence/qualification/software-matrix.json
+wrote /Users/user/tt/tt/zyvor-ota/evidence/qualification/software-matrix.json
 software qualification rows passed; hardware matrix still required for production

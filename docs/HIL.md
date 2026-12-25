@@ -21,11 +21,11 @@ Never treat the generic lab image as a Minewing silicon claim.
 
 ## Track A — Generic QEMU lab (complete)
 
-Built and exercised on lab host `80.79.5.173` (2026-09-14):
+Built and exercised on lab host `203.0.113.20` (2026-09-14):
 
 | Step | Result |
 |---|---|
-| Image build | [`scripts/hil/build-qemu-rauc-lab.sh`](https://github.com/zyvorai/ota/blob/main/scripts/hil/build-qemu-rauc-lab.sh) → `/home/sus/zyvor-qemu-lab/disk.img` |
+| Image build | [`scripts/hil/build-qemu-rauc-lab.sh`](https://github.com/zyvorai/ota/blob/main/scripts/hil/build-qemu-rauc-lab.sh) → `/home/user/zyvor-qemu-lab/disk.img` |
 | Guest | KVM + DHCP + SSH; live `rauc status` (booted rootfs.A) |
 | Signed install | `INSTALL_RC=0` to inactive slot |
 | Bad signature | Rejected (`BAD_RC=1`) |
@@ -37,7 +37,7 @@ Evidence:
 - Checklist: [`evidence/qualification/qemu-lab/CHECKLIST.md`](https://github.com/zyvorai/ota/blob/main/evidence/qualification/qemu-lab/CHECKLIST.md) (`qemu_lab_complete=true`)
 - HIL stamp: [`evidence/qualification/hil/20260914T192634Z/`](https://github.com/zyvorai/ota/blob/main/evidence/qualification/hil/20260914T192634Z/)
 - Notes: [`evidence/qualification/qemu-lab/README.md`](https://github.com/zyvorai/ota/blob/main/evidence/qualification/qemu-lab/README.md)
-- Disk copy checked 2026-09-21 at `/home/sus/zyvor-qemu-lab/disk.img` and `$HOME/zyvor-qemu-lab/disk.img` (`7b8ce8ecbce8b43f…`). Presence smoke only. Not re-booted, not a release asset, not Minewing.
+- Disk copy checked 2026-09-21 at `/home/user/zyvor-qemu-lab/disk.img` and `$HOME/zyvor-qemu-lab/disk.img` (`7b8ce8ecbce8b43f…`). Presence smoke only. Not re-booted, not a release asset, not Minewing.
 
 Sign **lab-only** checklist (never Minewing hardware-checklist):
 

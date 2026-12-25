@@ -3,8 +3,11 @@
 # SPDX-License-Identifier: LicenseRef-Zyvor-Production-2.0
 
 # Wire zyvor-ota + fleet + nodra + device-agent + relay-edge on one host and verify.
-# Run ON the target host as sus (with passwordless sudo).
+# Run ON the target host as the lab user (with passwordless sudo).
 set -euo pipefail
+
+LAB_USER="${LAB_USER:-$(id -un)}"
+LAB_IP="${LAB_IP:-$(hostname -I | awk '{print $1}')}"
 
 FLEET_HTTP=http://127.0.0.1:18090
 FLEET_HTTPS=https://127.0.0.1:18090
@@ -12,7 +15,7 @@ NODRA=http://127.0.0.1:18447
 DEVICE=http://127.0.0.1:9188
 RELAY=https://127.0.0.1:18086
 OTA_SOCK=/run/zyvor-ota-demo/agent.sock
-WORK=/home/sus/.deployments/zyvor-lab-wire
+WORK=$HOME/.deployments/zyvor-lab-wire
 mkdir -p "$WORK"/{tls,nodrad,reports}
 CJ=/tmp/fleet-wire.cj
 REPORT="$WORK/reports/wire-$(date +%Y%m%d-%H%M%S).txt"
@@ -35,7 +38,7 @@ if [[ ! -f /etc/zyvor-fleet/tls/cert.pem ]]; then
   sudo mkdir -p /etc/zyvor-fleet/tls
   openssl req -x509 -newkey rsa:2048 -nodes -keyout "$WORK/tls/key.pem" -out "$WORK/tls/cert.pem" \
     -days 365 -subj "/CN=zyvor-fleet-lab" \
-    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:80.79.5.173" 2>/dev/null
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:$LAB_IP" 2>/dev/null
   sudo install -m 640 -o zyvor-fleet -g zyvor-fleet "$WORK/tls/cert.pem" /etc/zyvor-fleet/tls/cert.pem
   sudo install -m 640 -o zyvor-fleet -g zyvor-fleet "$WORK/tls/key.pem" /etc/zyvor-fleet/tls/key.pem
 fi
@@ -78,14 +81,14 @@ rm -f "$CJ"
 "${CURL_F[@]}" -X POST "$FLEET/api/v1/auth/login" -H 'Content-Type: application/json' \
   -d '{"email":"admin@zyvor.local","password":"zyvor-fleet-demo"}' >/dev/null
 OTA_JSON=$("${CURL_F[@]}" -X POST "$FLEET/api/v1/ota/devices" -H 'Content-Type: application/json' -H 'X-Zyvor-Request: 1' \
-  -d '{"deviceId":"NLDW4-4-16-36","name":"lab-host","siteId":"lab"}')
+  -d '{"deviceId":"lab-host","name":"lab-host","siteId":"lab"}')
 echo "$OTA_JSON" | tee "$WORK/ota-device.json" >/dev/null
 OTA_TOKEN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$WORK/ota-device.json")
 [[ -n "$OTA_TOKEN" ]] && pass "OTA device token issued" || fail "OTA device token"
 
 # Put a placeholder assignment (invalid signature is OK for delivery test; agent may reject on submit)
-ASSIGN='{"job_id":"lab-wire-1","device_id":"NLDW4-4-16-36","auto_reboot":false,"not_before":"2020-01-01T00:00:00Z","deadline":"2099-01-01T00:00:00Z","release":{"key_id":"demo","payload":"e30=","signature":"AA=="}}'
-"${CURL_F[@]}" -X PUT "$FLEET/api/v1/ota/devices/NLDW4-4-16-36/assignment" -H 'Content-Type: application/json' -H 'X-Zyvor-Request: 1' \
+ASSIGN='{"job_id":"lab-wire-1","device_id":"lab-host","auto_reboot":false,"not_before":"2020-01-01T00:00:00Z","deadline":"2099-01-01T00:00:00Z","release":{"key_id":"demo","payload":"e30=","signature":"AA=="}}'
+"${CURL_F[@]}" -X PUT "$FLEET/api/v1/ota/devices/lab-host/assignment" -H 'Content-Type: application/json' -H 'X-Zyvor-Request: 1' \
   -d "$ASSIGN" >/dev/null && pass "OTA assignment published" || fail "OTA assignment publish"
 
 info "=== 4) Point zyvor-otad-demo at Fleet OTA contract ==="
@@ -112,17 +115,17 @@ systemctl is-active --quiet zyvor-otad-demo && pass "ota restarted with fleet_ur
 
 # Poll Fleet assignment via device token (simulates agent GET)
 CODE=$(curl -sk -o /tmp/asg.json -w '%{http_code}' -H "Authorization: Bearer $OTA_TOKEN" \
-  "$FLEET/v1/devices/NLDW4-4-16-36/assignment")
+  "$FLEET/v1/devices/lab-host/assignment")
 [[ "$CODE" == "200" ]] && pass "OTA GET assignment via device token (HTTP $CODE)" || fail "OTA GET assignment HTTP $CODE"
 
 # Post a synthetic event batch (contiguous ACK)
 EV='[{"sequence":1,"job_id":"lab-wire-1","state":"accepted","time":"2026-09-14T00:00:00Z"}]'
 ACK=$(curl -sk -H "Authorization: Bearer $OTA_TOKEN" -H 'Content-Type: application/json' \
-  -d "$EV" "$FLEET/v1/devices/NLDW4-4-16-36/events")
+  -d "$EV" "$FLEET/v1/devices/lab-host/events")
 echo "$ACK" | grep -q '"sequence":1' && pass "OTA events ACK contiguous: $ACK" || fail "OTA events ACK: $ACK"
 
 info "=== 5) Fleet-agent + Device Agent inventory merge ==="
-sudo tee /etc/systemd/system/zyvor-fleet-agent.service >/dev/null <<'UNIT'
+sed "s|@HOME@|$HOME|g; s|@USER@|$LAB_USER|g" <<'UNIT' | sudo tee /etc/systemd/system/zyvor-fleet-agent.service >/dev/null
 [Unit]
 Description=Zyvor Fleet site agent (lab)
 After=network-online.target zyvor-fleet.service zyvor-device-agent.service
@@ -130,13 +133,13 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=sus
+User=@USER@
 ExecStart=/usr/local/bin/fleet-agent \
   --server https://127.0.0.1:18090 \
   --name lab-nldw4 \
   --region lab-eu \
   --enrollment-token zf_enroll_demo-local-only \
-  --state /home/sus/.deployments/zyvor-lab-wire/fleet-agent-state.json \
+  --state @HOME@/.deployments/zyvor-lab-wire/fleet-agent-state.json \
   --labels class=lab,tier=smoke \
   --interval 10s \
   --device-agent-url http://127.0.0.1:9188
@@ -175,8 +178,9 @@ sleep 8
 SITES=$("${CURL_F[@]}" "$FLEET/api/v1/sites")
 echo "$SITES" | tee "$WORK/sites.json" >/dev/null
 python3 - <<'PY' | tee -a "$REPORT"
+import os
 import json
-sites=json.load(open("/home/sus/.deployments/zyvor-lab-wire/sites.json"))
+sites=json.load(open(os.path.expanduser("~/.deployments/zyvor-lab-wire/sites.json")))
 assert isinstance(sites, list), sites
 print(f"sites={len(sites)}")
 if not sites:
@@ -279,7 +283,7 @@ PY
 fi
 
 info "=== 7) Relay-edge smoke ==="
-if EDGE="$RELAY" /home/sus/.deployments/zyvor-relay-edge/../../relay-edge/scripts/smoke.sh 2>/dev/null; then
+if EDGE="$RELAY" $HOME/.deployments/zyvor-relay-edge/../../relay-edge/scripts/smoke.sh 2>/dev/null; then
   pass "relay-edge smoke"
 else
   # scripts may not be on remote — curl UI modules instead
