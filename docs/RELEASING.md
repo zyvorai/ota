@@ -5,7 +5,7 @@ hero:
 ---
 
 1. Update the version constant, Makefile and source SBOM version together.
-2. Use a current supported Go patch release; CI pins Go 1.27.1 for this revision.
+2. Use a current supported Go patch release; CI pins Go 1.27.5 for this revision.
 3. Run formatting, tests/race/vet, simulator E2E, `make qualify`, and both architecture builds.
 4. Run govulncheck and review RAUC/BSP image advisories separately.
 5. Keep board qualification status explicit in the release notes (`docs/QUALIFICATION.md`).

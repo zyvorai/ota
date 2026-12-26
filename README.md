@@ -20,7 +20,7 @@ Fleet decides **which devices and when**. OTA verifies and installs a device OS 
 
 ## Quickstart
 
-Requirements: Linux, Go 1.27.1 or a newer supported patch, Python 3 for the demo, GCC for race tests, and `dbus-daemon` for protocol tests.
+Requirements: Linux, Go 1.27.5 or a newer supported patch, Python 3 for the demo, GCC for race tests, and `dbus-daemon` for protocol tests.
 
 ```sh
 git clone https://github.com/zyvorai/ota.git

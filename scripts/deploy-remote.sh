@@ -28,7 +28,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 VERSION="0.2.0"
-GO_VERSION="1.27.1"
+GO_VERSION="1.27.5"
 REMOTE_DIR=""
 DEPLOY_PROFILE="full"
 DEPLOY_LOG="${ZYVOR_OTA_DEPLOY_LOG:-${HOME}/.zyvor-ota/deploy-$(date +%Y%m%d-%H%M%S).log}"
