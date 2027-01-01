@@ -19,11 +19,18 @@ func ExportCampaign(dir string, assignment Assignment, artifactDir string) error
 		return err
 	}
 	for _, a := range arts {
-		src := filepath.Join(artifactDir, a.SHA256+".raucb")
+		src, err := digestFile(artifactDir, a.SHA256)
+		if err != nil {
+			return err
+		}
+		dst, err := digestFile(dir, a.SHA256)
+		if err != nil {
+			return err
+		}
 		if err = CheckArtifact(src, a); err != nil {
 			return err
 		}
-		if err = copyFile(src, filepath.Join(dir, a.SHA256+".raucb")); err != nil {
+		if err = copyFile(src, dst); err != nil {
 			return err
 		}
 	}
@@ -100,7 +107,11 @@ func ImportCampaign(dir string) (Assignment, error) {
 		return Assignment{}, err
 	}
 	for _, art := range arts {
-		if err = CheckArtifact(filepath.Join(dir, art.SHA256+".raucb"), art); err != nil {
+		path, err := digestFile(dir, art.SHA256)
+		if err != nil {
+			return Assignment{}, err
+		}
+		if err = CheckArtifact(path, art); err != nil {
 			return Assignment{}, err
 		}
 	}
@@ -118,7 +129,10 @@ func CopyToMedia(mediaDir, artifactPath string, a Artifact) (string, error) {
 	if err := os.MkdirAll(mediaDir, 0700); err != nil {
 		return "", err
 	}
-	dst := filepath.Join(mediaDir, a.SHA256+".raucb")
+	dst, err := digestFile(mediaDir, a.SHA256)
+	if err != nil {
+		return "", err
+	}
 	if err := copyFile(artifactPath, dst); err != nil {
 		return "", err
 	}
@@ -132,7 +146,11 @@ func InstallCampaign(mediaDir, campaignDir string, assignment Assignment) error 
 		return err
 	}
 	for _, a := range arts {
-		if _, err = CopyToMedia(mediaDir, filepath.Join(campaignDir, a.SHA256+".raucb"), a); err != nil {
+		src, err := digestFile(campaignDir, a.SHA256)
+		if err != nil {
+			return err
+		}
+		if _, err = CopyToMedia(mediaDir, src, a); err != nil {
 			return err
 		}
 	}
