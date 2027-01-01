@@ -172,10 +172,17 @@ func (s *Server) origin(r *http.Request) (io.ReadCloser, error) {
 	if u.Scheme != "https" && !local {
 		return nil, ErrNoUpstream
 	}
-	if !hostAllowed(s.OriginHosts, u.Host) {
+	host, ok := allowedHost(s.OriginHosts, u.Host)
+	if !ok {
 		return nil, ErrNoUpstream
 	}
-	req, err := http.NewRequest(http.MethodGet, raw, nil)
+	// The host comes from the allowlist, not from the request header.
+	scheme := "https://"
+	if local {
+		scheme = "http://"
+	}
+	target := scheme + host + "/" + strings.TrimPrefix(u.EscapedPath(), "/")
+	req, err := http.NewRequest(http.MethodGet, target, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -194,13 +201,14 @@ func (s *Server) origin(r *http.Request) (io.ReadCloser, error) {
 	return resp.Body, nil
 }
 
-func hostAllowed(hosts []string, host string) bool {
+// allowedHost returns the configured allowlist entry matching host.
+func allowedHost(hosts []string, host string) (string, bool) {
 	for _, h := range hosts {
-		if strings.EqualFold(strings.TrimSpace(h), host) {
-			return true
+		if h = strings.TrimSpace(h); strings.EqualFold(h, host) {
+			return h, true
 		}
 	}
-	return false
+	return "", false
 }
 
 // ErrNoUpstream is returned by tests that should have hit the cache.

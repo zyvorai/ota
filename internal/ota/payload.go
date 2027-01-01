@@ -67,7 +67,10 @@ func applySidePayloads(stateDir string, rel Release, checks []Check) (err error)
 		if t.Type == "os.rauc" {
 			continue
 		}
-		src := filepath.Join(stateDir, "cache", t.Artifact.SHA256+".raucb")
+		var src string
+		if src, err = digestFile(filepath.Join(stateDir, "cache"), t.Artifact.SHA256); err != nil {
+			return err
+		}
 		if err = CheckArtifact(src, t.Artifact); err != nil {
 			return err
 		}

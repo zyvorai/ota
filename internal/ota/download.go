@@ -32,13 +32,52 @@ func (d Downloader) checkURL(u *url.URL) error {
 	if !secure && !localDemo {
 		return errors.New("artifact requires HTTPS (simulator permits loopback HTTP)")
 	}
+	if _, ok := d.allowedHost(u.Host); !ok {
+		return errors.New("artifact host not allowlisted")
+	}
+	return nil
+}
+
+// allowedHost returns the configured allowlist entry matching host.
+func (d Downloader) allowedHost(host string) (string, bool) {
 	for _, h := range d.Config.DownloadHosts {
-		if strings.EqualFold(h, u.Host) {
-			return nil
+		if strings.EqualFold(h, host) {
+			return h, true
 		}
 	}
-	return errors.New("artifact host not allowlisted")
+	return "", false
 }
+
+// requestURL checks u and rebuilds it with the host taken from the allowlist,
+// so the request can only go to a configured host.
+func (d Downloader) requestURL(u *url.URL) (string, error) {
+	if err := d.checkURL(u); err != nil {
+		return "", err
+	}
+	host, ok := d.allowedHost(u.Host)
+	if !ok {
+		return "", errors.New("artifact host not allowlisted")
+	}
+	scheme := "https://"
+	if u.Scheme == "http" { // loopback only, see checkURL
+		scheme = "http://"
+	}
+	target := scheme + host + "/" + strings.TrimPrefix(u.EscapedPath(), "/")
+	if u.RawQuery != "" {
+		target += "?" + u.RawQuery
+	}
+	return target, nil
+}
+
+// digestFile returns dir/{sha}.raucb. Artifact file names come from release
+// data, so anything that is not a plain SHA-256 digest is refused here.
+func digestFile(dir, sha string) (string, error) {
+	if !digestPattern.MatchString(sha) {
+		return "", errors.New("invalid artifact digest")
+	}
+	return filepath.Join(dir, sha+".raucb"), nil
+}
+
 func CheckArtifact(path string, a Artifact) error {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
@@ -79,7 +118,8 @@ func (d Downloader) fetch(ctx context.Context, a Artifact) (string, int64, bool,
 	if u.Scheme == "file" {
 		return d.fetchFile(a, u)
 	}
-	if err = d.checkURL(u); err != nil {
+	target, err := d.requestURL(u)
+	if err != nil {
 		return "", 0, false, err
 	}
 	if !digestPattern.MatchString(a.SHA256) || a.Size <= 0 || a.Size > d.Config.MaxArtifactBytes {
@@ -89,7 +129,10 @@ func (d Downloader) fetch(ctx context.Context, a Artifact) (string, int64, bool,
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return "", 0, false, err
 	}
-	final := filepath.Join(dir, a.SHA256+".raucb")
+	final, err := digestFile(dir, a.SHA256)
+	if err != nil {
+		return "", 0, false, err
+	}
 	part := final + ".part"
 	if CheckArtifact(final, a) == nil {
 		return final, a.Size, false, nil
@@ -151,7 +194,7 @@ func (d Downloader) fetch(ctx context.Context, a Artifact) (string, int64, bool,
 		}
 		return d.checkURL(req.URL)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.URL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return "", 0, false, err
 	}
@@ -224,9 +267,10 @@ func (d Downloader) fetchFile(a Artifact, u *url.URL) (string, int64, bool, erro
 	}
 	path := filepath.Clean(u.Path)
 	rel, err := filepath.Rel(d.Config.LocalMediaDir, path)
-	if err != nil || !filepath.IsAbs(path) || strings.HasPrefix(rel, "..") {
+	if err != nil || !filepath.IsAbs(path) || !filepath.IsLocal(rel) {
 		return "", 0, false, errors.New("artifact path outside local media")
 	}
+	path = filepath.Join(d.Config.LocalMediaDir, rel)
 	if err := CheckArtifact(path, a); err != nil {
 		return "", 0, false, err
 	}
@@ -240,7 +284,10 @@ func (d Downloader) localMediaFile(a Artifact) (string, error) {
 	if d.Config.LocalMediaDir == "" || !digestPattern.MatchString(a.SHA256) {
 		return "", nil
 	}
-	path := filepath.Join(d.Config.LocalMediaDir, a.SHA256+".raucb")
+	path, err := digestFile(d.Config.LocalMediaDir, a.SHA256)
+	if err != nil {
+		return "", err
+	}
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -273,7 +320,10 @@ func (d Downloader) stageLocal(a Artifact, path string) (string, int64, bool, er
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return "", 0, false, err
 	}
-	final := filepath.Join(dir, a.SHA256+".raucb")
+	final, err := digestFile(dir, a.SHA256)
+	if err != nil {
+		return "", 0, false, err
+	}
 	if CheckArtifact(final, a) == nil {
 		return final, a.Size, false, nil
 	}
@@ -356,7 +406,11 @@ func (d Downloader) fetchFromRelay(ctx context.Context, a Artifact) (string, int
 		return "", 0, false, nil
 	}
 	dir := filepath.Join(d.Config.StateDir, "cache")
-	part := filepath.Join(dir, a.SHA256+".raucb.part")
+	final, err := digestFile(dir, a.SHA256)
+	if err != nil {
+		return "", 0, false, err
+	}
+	part := final + ".part"
 	f, err := os.OpenFile(part, os.O_CREATE|os.O_TRUNC|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return "", 0, false, err
@@ -372,7 +426,6 @@ func (d Downloader) fetchFromRelay(ctx context.Context, a Artifact) (string, int
 		os.Remove(part)
 		return "", 0, false, err
 	}
-	final := filepath.Join(dir, a.SHA256+".raucb")
 	if err = os.Rename(part, final); err != nil {
 		os.Remove(part)
 		return "", 0, false, err

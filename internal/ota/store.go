@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -282,7 +281,8 @@ func (s *Store) Backup(dest string) error {
 	if _, err := os.Stat(dest); err == nil {
 		return errors.New("backup destination exists")
 	}
-	_, err := s.db.Exec(`VACUUM INTO '` + strings.ReplaceAll(dest, "'", "''") + `'`)
+	// The file name is bound, never spliced into the statement.
+	_, err := s.db.Exec(`VACUUM INTO ?`, dest)
 	return err
 }
 
