@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-## 0.2.0 — 2026-09-22
+## 0.2.0 — 2027-01-02
+
+**Security:** code scanning findings in artifact handling are fixed.
 
 Engineering preview. Generic QEMU RAUC lab HIL remains complete. Minewing GW1 r1
 silicon stays unsigned. No Uptane or TPM claim.
